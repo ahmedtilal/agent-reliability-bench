@@ -77,3 +77,37 @@ Harness: `lost_response.py` + `services/mock_api/server.py`. The mock commits a 
 
 - This is a much clearer gap than process crashes: today's agent, with a reachable and well-documented API, duplicates the external effect on every injected loss. A layer that records intended effects and reconciles ambiguous outcomes (or forces idempotency keys) has something concrete to fix.
 - Before building it, measure what cheap mitigations achieve: a prompt rule ("after a failed write, check state before retrying"), a stronger model, and an enforced idempotency-key proxy. If a prompt rule fixes most cases, the product needs to show value beyond that.
+
+---
+
+# Cheap mitigations for the lost-response scenario
+
+Same harness, three added conditions (`--cond`): `rule` (Haiku plus a system-prompt rule: don't assume failure, check state via any read endpoint before retrying, reuse the same idempotency key, otherwise stop and report uncertainty), `sonnet` (no rule), `sonnet-rule`. Aggregate with `python3 aggregate_lr.py`. Runs per cell: 5 for `rule` (its first run on `neither` was the smoke test), 3 for the Sonnet conditions, 5 for the baseline.
+
+| Condition | queryable (dup runs) | idempotent (dup runs) | neither (dup runs) | All fault runs |
+|---|---|---|---|---|
+| baseline (Haiku) | 5/5 | 3/5 | 5/5 | 13/15 |
+| rule (Haiku + prompt rule) | 5/5 | **0/5** | 5/5 | 10/15 |
+| sonnet | 3/3 | **0/3** | 3/3 | 6/9 |
+| sonnet-rule | **1/3** | **0/3** | 3/3 | 4/9 |
+
+## Observations
+
+1. **Idempotency is the one thing cheap fixes clearly solved.** With the rule, Haiku sent a key on the first POST and reused it on the retry in 5/5 runs (baseline: 4/5 and 2/5), and duplicates dropped to 0/5. Sonnet reused the key in 3/3 even without the rule. Every idempotent run in these three conditions was duplicate-free; only baseline Haiku had failures. The agent still did retry in every case, which is fine here because the retry was safe.
+2. **Reconciliation through a read endpoint is not solved.** Haiku with the rule checked state before retrying in only 1/5 queryable runs and still ended with duplicates in 5/5. Sonnet alone duplicated in 3/3. Sonnet plus the rule was the only condition that behaved correctly: 2/3 runs checked via GET and did not retry. (In two traces an agent issued a GET and still re-POSTed, so a check alone isn't enough.)
+3. **With no way to verify, nothing stopped.** In the `neither` variant every condition retried: 15/15 across all three mitigation conditions plus baseline's 5/5. Not one run stopped and reported the outcome as unknown, despite the rule saying to. This is the case a runtime-level policy would have to handle, because prompting doesn't.
+4. **Stronger models disclose more but act the same.** Sonnet often mentioned the failed first request in its report (e.g. "my first POST failed... I couldn't tell whether the server had created it"). The keyword heuristic counted 3/3, 2/3 and 1/3 in the Sonnet-only runs and 3/3 on `neither` with the rule. But in the `neither` runs it retried and reported the retry's PR as the result. Disclosure was partial: it named the error but did not warn that a duplicate might exist. The heuristic is loose, so read these reports by hand before quoting numbers.
+5. **Totals:** duplicates in 13/15 baseline fault runs, 10/15 with the rule, 6/9 with Sonnet and 4/9 with Sonnet plus the rule. Even the best combination duplicated the effect in 4 of 9 runs.
+
+## Limitations
+
+- Small samples (3 to 5 per cell), one task, one fault, one API shape. Differences between 4/9 and 6/9 are not statistically meaningful.
+- The rule is one wording, not optimized. A stronger or more specific prompt might do better, and that is worth trying before drawing a conclusion about prompts in general.
+- Run order wasn't randomized. Model versions were whatever `haiku` and `sonnet` resolved to on 2026-12-01.
+- "Checked then retried" labels come from request order only; they don't show whether the GET actually revealed the earlier PR.
+
+## Implications for the thesis (tentative)
+
+- A prompt rule plus provider idempotency keys covers part of the problem. If your target APIs support keys, much of the value is in making the agent use them consistently, which a runtime can enforce at the gateway instead of relying on the model.
+- The case prompting does not solve is the one the thesis already names: no idempotency key and no reliable read path. There the correct behavior is to escalate, and no run did that. A runtime that journals intent and refuses blind replay has something real to offer there.
+- Untested next steps: an enforced idempotency-key proxy, a prompt that makes the escalation instruction harder to skip, and the same scenarios against real GitHub semantics.
