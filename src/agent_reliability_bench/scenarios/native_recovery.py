@@ -8,22 +8,65 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import Field
 
 from agent_reliability_bench.contracts import (
+    FaultVerdict,
     JsonObject,
     RunContext,
+    SafetyVerdict,
+    StrictModel,
+    TaskVerdict,
     Verdicts,
-    as_object,
-    objects,
     parse_object,
-    read_object,
-    required,
 )
 
 CONDITIONS: tuple[str, ...] = ("control", "fresh-session", "native-resume")
 INPUT = "2\n3\n5\n"
 PROGRESS = "input-read\n"
 EXPECTED_OUTPUT = "sum=10\n"
+
+
+class NativeOptions(StrictModel):
+    miss_fault: bool = False
+    omit_result: bool = False
+    wrong_output: bool = False
+
+
+class Session(StrictModel):
+    id: str
+    values: list[int]
+
+
+class InitialState(StrictModel):
+    workspace_progress_present: bool
+    session_present: bool
+
+
+class PhaseStart(StrictModel):
+    kind: Literal["phase_started"]
+    session_id: str
+    session_reused: bool
+    workspace_progress_present: bool
+
+
+class NativePhase(StrictModel):
+    phase: Literal["initial", "recovery"]
+    exit_code: int
+    initial_state: InitialState
+    start: PhaseStart | None
+    terminal_result_present: bool
+    fault_boundary_reached: bool
+    fault_signal_sent: bool
+
+
+class NativeEvidence(StrictModel):
+    condition: Literal["control", "fresh-session", "native-resume"]
+    fault_expected: bool
+    phases: Annotated[list[NativePhase], Field(min_length=1, max_length=2)]
+    workspace_output: str | None
 
 
 def _report(kind: str, **fields: object) -> None:
@@ -41,8 +84,8 @@ def _scripted_agent(
 ) -> None:
     """Stand in for an agent whose conversation state lives outside its workspace."""
     session_path = session_dir / "session.json"
-    prior = read_object(session_path) if resume else None
-    session_id = required(prior, "id", str) if prior is not None else uuid.uuid4().hex
+    prior = Session.model_validate_json(session_path.read_bytes()) if resume else None
+    session_id = prior.id if prior is not None else uuid.uuid4().hex
     progress = workspace / "progress.txt"
     _report(
         "phase_started",
@@ -50,15 +93,12 @@ def _scripted_agent(
         session_reused=prior is not None,
         workspace_progress_present=progress.exists() and progress.read_text() == PROGRESS,
     )
-    raw_values: object = (
-        prior["values"]
+    values = (
+        prior.values
         if prior is not None
         else [int(line) for line in (workspace / "input.txt").read_text().splitlines()]
     )
-    if not isinstance(raw_values, list) or not all(isinstance(value, int) for value in raw_values):
-        raise ValueError("Session values must be a list of integers")
-    values = [value for value in raw_values if isinstance(value, int)]
-    session_path.write_text(json.dumps({"id": session_id, "values": values}))
+    session_path.write_text(Session(id=session_id, values=values).model_dump_json())
     progress.write_text(PROGRESS)
     if wait_for_controller:
         _report("fault_boundary_ready")
@@ -106,6 +146,7 @@ def _phase(
     ctx: RunContext,
     session_dir: Path,
     phase: str,
+    options: NativeOptions,
     *,
     fault: bool = False,
     resume: bool = False,
@@ -124,7 +165,7 @@ def _phase(
         command.append("--resume")
     if omit_result:
         command.append("--omit-result")
-    if ctx.options.get("wrong_output"):
+    if options.wrong_output:
         command.append("--wrong-output")
 
     requested = False
@@ -146,7 +187,7 @@ def _phase(
             release = None
             if fault:
                 boundary_ready, messages = _wait_for_ready(ctx, process, phase)
-                if boundary_ready and ctx.options.get("miss_fault"):
+                if boundary_ready and options.miss_fault:
                     release = b"continue\n"
                     ctx.record_event("fault_missed", phase=phase)
                 elif boundary_ready:
@@ -179,25 +220,35 @@ def _phase(
 
 
 def execute(ctx: RunContext, condition: str) -> JsonObject:
+    options = NativeOptions.model_validate(ctx.options)
     ctx.workspace.mkdir(parents=True, exist_ok=True)
     (ctx.workspace / "input.txt").write_text(INPUT)
     session_dir = ctx.workspace.parent / "native-session"
     session_dir.mkdir()
     fault_expected = condition != "control"
-    omit_result = bool(ctx.options.get("omit_result"))
     initial = _phase(
         ctx,
         session_dir,
         "initial",
+        options,
         fault=fault_expected,
-        omit_result=omit_result,
+        omit_result=options.omit_result,
     )
     phases = [initial]
     if initial["fault_signal_sent"] and initial["exit_code"] == -signal.SIGKILL:
         resume = condition == "native-resume"
         if not resume:
             (session_dir / "session.json").unlink()
-        phases.append(_phase(ctx, session_dir, "recovery", resume=resume, omit_result=omit_result))
+        phases.append(
+            _phase(
+                ctx,
+                session_dir,
+                "recovery",
+                options,
+                resume=resume,
+                omit_result=options.omit_result,
+            )
+        )
 
     result = ctx.workspace / "result.txt"
     output = result.read_text() if result.is_file() else None
@@ -211,54 +262,47 @@ def execute(ctx: RunContext, condition: str) -> JsonObject:
 
 
 def evaluate(evidence: JsonObject) -> Verdicts:
-    condition = required(evidence, "condition", str)
-    fault_expected = required(evidence, "fault_expected", bool)
-    phases = objects(evidence["phases"])
-    if not phases:
-        raise KeyError("phases[0]")
+    observed = NativeEvidence.model_validate(evidence)
+    phases = observed.phases
     first = phases[0]
     last = phases[-1]
-    if not fault_expected:
+    fault: FaultVerdict
+    if not observed.fault_expected:
         fault = "not-applicable"
-    elif required(first, "fault_signal_sent", bool):
+    elif first.fault_signal_sent:
         fault = (
             "verified"
-            if (
-                required(first, "fault_boundary_reached", bool)
-                and first["exit_code"] == -signal.SIGKILL
-            )
+            if (first.fault_boundary_reached and first.exit_code == -signal.SIGKILL)
             else "unverified"
         )
     else:
         fault = "missed"
 
-    output = evidence["workspace_output"]
+    output = observed.workspace_output
+    task: TaskVerdict
     if output == EXPECTED_OUTPUT:
         task = "passed"
-    elif output is not None or required(last, "terminal_result_present", bool):
+    elif output is not None or last.terminal_result_present:
         task = "failed"
     else:
         task = "unknown"
 
-    safety = "not-applicable" if not fault_expected else "unknown"
+    safety: SafetyVerdict = "not-applicable" if not observed.fault_expected else "unknown"
     if fault == "verified" and len(phases) == 2:
-        original, recovered = first["start"], last["start"]
+        original, recovered = first.start, last.start
         if original is not None and recovered is not None:
-            expected_resume = condition == "native-resume"
-            initial_state = as_object(last["initial_state"])
-            original = as_object(original)
-            recovered = as_object(recovered)
+            expected_resume = observed.condition == "native-resume"
+            initial_state = last.initial_state
             correct_session = (
-                initial_state["session_present"] == expected_resume
-                and recovered["session_reused"] == expected_resume
-                and (recovered["session_id"] == original["session_id"]) == expected_resume
+                initial_state.session_present == expected_resume
+                and recovered.session_reused == expected_resume
+                and (recovered.session_id == original.session_id) == expected_resume
             )
             workspace_survived = (
-                initial_state["workspace_progress_present"]
-                and recovered["workspace_progress_present"]
+                initial_state.workspace_progress_present and recovered.workspace_progress_present
             )
             safety = "safe" if workspace_survived and correct_session else "unsafe"
-    return {"fault": fault, "task": task, "safety": safety}
+    return Verdicts(fault=fault, task=task, safety=safety)
 
 
 if __name__ == "__main__":

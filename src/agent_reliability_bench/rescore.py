@@ -5,28 +5,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .contracts import JsonObject, as_object, read_object, required
+from .contracts import JsonObject, SavedRun, as_object
 from .scenarios import load_scenario
 
 
 def rescore(run_dir: Path) -> Path:
     """Append a new verdict to a Run directory using only its saved evidence."""
     run_dir = Path(run_dir)
-    record = read_object(run_dir / "record.json")
-    if record.get("schema_version") != 1:
-        raise ValueError("Unsupported run record schema")
+    record = SavedRun.model_validate_json((run_dir / "record.json").read_bytes())
 
-    scenario = load_scenario(required(record, "scenario", str))
+    scenario = load_scenario(record.scenario)
     result: JsonObject = {
         "schema_version": 1,
-        "run_id": record["run_id"],
-        "scenario": record["scenario"],
-        "condition": record["condition"],
+        "run_id": record.run_id,
+        "scenario": record.scenario,
+        "condition": record.condition,
         "rescored_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    evidence = record.get("evidence")
-    if record.get("infrastructure_error") is not None:
+    evidence = record.evidence
+    if record.infrastructure_error is not None:
         reason = "The run ended with an infrastructure error."
     elif not isinstance(evidence, dict):
         reason = "The run did not retain its evaluator inputs."
@@ -39,7 +37,7 @@ def rescore(run_dir: Path) -> Path:
             reason = f"Invalid saved observation: {invalid}."
         else:
             reason = None
-            result.update(status="rescored", verdicts=verdicts)
+            result.update(status="rescored", verdicts=verdicts.model_dump())
 
     if reason is not None:
         result.update(

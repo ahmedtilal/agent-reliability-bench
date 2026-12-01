@@ -7,7 +7,7 @@ name = "agent-reliability-bench"
 dynamic = ["version"]
 description = "Controlled evaluations of coding agent recovery"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["pydantic>=2.11,<3"]
 
 [project.scripts]
 agent-reliability-bench = "agent_reliability_bench.__main__:main"

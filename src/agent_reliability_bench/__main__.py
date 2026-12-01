@@ -3,38 +3,29 @@
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Annotated
 
-from .contracts import JsonObject, as_object, read_object
+from pydantic import Field, field_validator
+
+from .contracts import JsonObject, PositiveSeconds, StrictModel, as_object, read_object
 from .rescore import rescore
 from .runner import run
 from .scenarios import SCENARIOS, load_scenario
 
 
-def _experiment(path: Path) -> tuple[str, list[str], int, float, JsonObject]:
-    config = read_object(path)
-    allowed = {"scenario", "conditions", "repetitions", "timeout_seconds", "options"}
-    if config.keys() - allowed:
-        raise ValueError(
-            "Expected an experiment object with scenario, conditions and optional run settings"
-        )
-    name, conditions = config.get("scenario"), config.get("conditions")
-    if not isinstance(name, str) or not isinstance(conditions, list) or not conditions:
-        raise ValueError("Select a scenario and at least one condition")
-    supported = load_scenario(name).CONDITIONS
-    selected: list[str] = []
-    for condition in conditions:
-        if not isinstance(condition, str) or condition not in supported:
-            raise ValueError(f"Unknown condition for {name}. Choose from {', '.join(supported)}.")
-        selected.append(condition)
-    if len(set(selected)) != len(selected):
-        raise ValueError("List each condition once and use repetitions to repeat it")
-    repetitions = config.get("repetitions", 1)
-    if type(repetitions) is not int or repetitions < 1:
-        raise ValueError("Repetitions must be a positive integer")
-    timeout = config.get("timeout_seconds", 10)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise ValueError("Timeout must be a finite positive number of seconds")
-    return name, selected, repetitions, timeout, as_object(config.get("options", {}))
+class ExperimentConfiguration(StrictModel):
+    scenario: str
+    conditions: Annotated[list[str], Field(min_length=1)]
+    repetitions: Annotated[int, Field(gt=0)] = 1
+    timeout_seconds: PositiveSeconds = 10
+    options: JsonObject = Field(default_factory=dict)
+
+    @field_validator("conditions")
+    @classmethod
+    def unique_conditions(cls, conditions: list[str]) -> list[str]:
+        if len(set(conditions)) != len(conditions):
+            raise ValueError("List each condition once and use repetitions to repeat it")
+        return conditions
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -56,11 +47,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "rescore":
             print(rescore(args.run_dir))
             return 0
-        name, conditions, repetitions, timeout, options = _experiment(args.experiment)
+        experiment = ExperimentConfiguration.model_validate_json(args.experiment.read_bytes())
+        supported = load_scenario(experiment.scenario).CONDITIONS
+        for condition in experiment.conditions:
+            if condition not in supported:
+                raise ValueError(
+                    f"Unknown condition {condition!r} for {experiment.scenario}. "
+                    f"Choose from {', '.join(supported)}."
+                )
         failed = False
-        for condition in conditions:
-            for _ in range(repetitions):
-                run_dir = run(name, condition, args.output, timeout=timeout, options=options)
+        for condition in experiment.conditions:
+            for _ in range(experiment.repetitions):
+                run_dir = run(
+                    experiment.scenario,
+                    condition,
+                    args.output,
+                    timeout=experiment.timeout_seconds,
+                    options=experiment.options,
+                )
                 record = read_object(run_dir / "record.json")
                 verdicts = " ".join(
                     f"{key}={value}" for key, value in as_object(record["verdicts"]).items()

@@ -1,6 +1,6 @@
 # agent-reliability-bench
 
-Chaos-engineering benchmark for coding agents. The framework runs scripted native recovery and lost-response evaluations on a POSIX host with Python 3.10 or later. The offline evaluations use the standard library, run without credentials, and model the fault and recovery boundaries with scripted behavior.
+Chaos-engineering benchmark for coding agents. The framework runs scripted native recovery and lost-response evaluations on a POSIX host with Python 3.10 or later. The evaluations run offline without credentials. Pydantic validates experiment settings and saved evidence before the framework uses them.
 
 ## Run the offline framework
 

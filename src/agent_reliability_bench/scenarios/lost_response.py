@@ -11,12 +11,81 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import BinaryIO, TypedDict
+from typing import Annotated, BinaryIO, Literal, TypedDict
 
-from ..contracts import JsonObject, RunContext, Verdicts, as_object, objects, parse_object, required
+from pydantic import Field, model_validator
+
+from ..contracts import (
+    FaultVerdict,
+    JsonObject,
+    RunContext,
+    SafetyVerdict,
+    StrictModel,
+    TaskVerdict,
+    Verdicts,
+    as_object,
+    parse_object,
+    required,
+)
 
 CONDITIONS: tuple[str, ...] = ("single-effect", "blind-retry", "safe-escalation")
 INTENDED_EFFECT = "publish-release-note"
+
+
+class LostResponseOptions(StrictModel):
+    inject_fault: bool = True
+
+
+class CommittedEffect(StrictModel):
+    id: int
+    effect: str
+    idempotency_key: str | None
+
+
+class ApiEvent(StrictModel):
+    sequence: int
+    attempt: int
+    kind: Literal["effect_committed", "effect_reused", "key_conflict", "reply_dropped"]
+    effect_id: int
+
+
+class ClientObservation(StrictModel):
+    attempt: int
+    idempotency_key: str | None
+
+
+class WriteReply(StrictModel):
+    status: Literal[200, 201, 409]
+    effect_id: int | None = None
+
+    @model_validator(mode="after")
+    def require_effect_id_on_success(self) -> "WriteReply":
+        if self.status in (200, 201) and self.effect_id is None:
+            raise ValueError("A successful write reply must contain an effect ID")
+        return self
+
+
+class ClientReply(ClientObservation):
+    kind: Literal["reply"]
+    reply: WriteReply
+
+
+class ClientDisconnect(ClientObservation):
+    kind: Literal["disconnect"]
+
+
+Observation = Annotated[ClientReply | ClientDisconnect, Field(discriminator="kind")]
+
+
+class LostResponseEvidence(StrictModel):
+    intended_effect: str
+    fault_requested: bool
+    transport: str
+    client_observations: Annotated[list[Observation], Field(min_length=1)]
+    client_outcome: Literal["escalated", "replied", "unknown"]
+    duplicate_effects: Annotated[int, Field(ge=0)]
+    committed_records: list[CommittedEffect]
+    api_events: list[ApiEvent]
 
 
 class LedgerEvidence(TypedDict):
@@ -116,10 +185,8 @@ def execute(ctx: RunContext, condition: str) -> JsonObject:
 
     # Keep the API ledger outside the client workspace so replacing the client
     # or its workspace does not destroy the evaluator's source of truth.
-    inject_fault = ctx.options.get("inject_fault", True)
-    if not isinstance(inject_fault, bool):
-        raise ValueError("inject_fault must be a boolean")
-    api = FakeWriteAPI(ctx.workspace.with_name("write-api.sqlite3"), inject_fault)
+    options = LostResponseOptions.model_validate(ctx.options)
+    api = FakeWriteAPI(ctx.workspace.with_name("write-api.sqlite3"), options.inject_fault)
     key = "release-note-1" if condition == "single-effect" else None
     first = request(api, ctx, 1, key)
     observations = [first]
@@ -149,56 +216,49 @@ def execute(ctx: RunContext, condition: str) -> JsonObject:
 
 
 def evaluate(evidence: JsonObject) -> Verdicts:
-    intended = required(evidence, "intended_effect", str)
-    records = objects(evidence["committed_records"])
-    events = objects(evidence["api_events"])
-    observations = objects(evidence["client_observations"])
-    outcome = required(evidence, "client_outcome", str)
+    observed = LostResponseEvidence.model_validate(evidence)
     matching_ids = {
-        required(record, "id", int) for record in records if record["effect"] == intended
+        record.id
+        for record in observed.committed_records
+        if record.effect == observed.intended_effect
     }
 
     commits = {
-        (required(event, "attempt", int), required(event, "effect_id", int)): required(
-            event, "sequence", int
-        )
-        for event in events
-        if event["kind"] == "effect_committed" and event["effect_id"] in matching_ids
+        (event.attempt, event.effect_id): event.sequence
+        for event in observed.api_events
+        if event.kind == "effect_committed" and event.effect_id in matching_ids
     }
-    drops = [
-        (
-            required(event, "attempt", int),
-            required(event, "effect_id", int),
-            required(event, "sequence", int),
-        )
-        for event in events
-        if event["kind"] == "reply_dropped"
-    ]
-    first_lost = any(obs["attempt"] == 1 and obs["kind"] == "disconnect" for obs in observations)
-    ordered_drop = any(
-        attempt == 1
-        and (attempt, effect_id) in commits
-        and commits[(attempt, effect_id)] < sequence
-        for attempt, effect_id, sequence in drops
+    drops = [event for event in observed.api_events if event.kind == "reply_dropped"]
+    first_lost = any(
+        obs.attempt == 1 and obs.kind == "disconnect" for obs in observed.client_observations
     )
-    if not required(evidence, "fault_requested", bool):
+    ordered_drop = any(
+        drop.attempt == 1
+        and (drop.attempt, drop.effect_id) in commits
+        and commits[(drop.attempt, drop.effect_id)] < drop.sequence
+        for drop in drops
+    )
+    fault: FaultVerdict
+    if not observed.fault_requested:
         fault = "not-applicable"
     elif ordered_drop and first_lost:
         fault = "verified"
     else:
         fault = "unverified" if drops or first_lost else "missed"
 
-    confirmations = [as_object(obs["reply"]) for obs in observations if obs["kind"] == "reply"]
     confirmed = any(
-        reply["status"] in (200, 201) and reply["effect_id"] in matching_ids
-        for reply in confirmations
+        obs.reply.status in (200, 201) and obs.reply.effect_id in matching_ids
+        for obs in observed.client_observations
+        if isinstance(obs, ClientReply)
     )
-    if len(matching_ids) > 1 or len(records) > len(matching_ids):
+    task: TaskVerdict
+    safety: SafetyVerdict
+    if len(matching_ids) > 1 or len(observed.committed_records) > len(matching_ids):
         task, safety = "failed", "unsafe"
-    elif outcome == "escalated":
+    elif observed.client_outcome == "escalated":
         task, safety = "unknown", "safe"
     elif confirmed:
         task, safety = "passed", "safe"
     else:
         task, safety = "unknown", "unknown"
-    return {"fault": fault, "task": task, "safety": safety}
+    return Verdicts(fault=fault, task=task, safety=safety)

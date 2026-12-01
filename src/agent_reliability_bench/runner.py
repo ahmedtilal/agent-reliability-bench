@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import math
 import os
 import platform
 import signal
@@ -15,7 +14,14 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import __version__
-from .contracts import JsonObject, Verdicts, as_object, parse_object, read_object, required
+from .contracts import (
+    JsonObject,
+    RunConfiguration,
+    Verdicts,
+    WorkerConfiguration,
+    WorkerResult,
+    parse_object,
+)
 from .scenarios import load_scenario
 
 
@@ -48,19 +54,14 @@ class _Context:
 
 
 def _worker(configuration: Path) -> None:
-    config = read_object(configuration)
-    scenario = load_scenario(required(config, "scenario", str))
+    config = WorkerConfiguration.model_validate_json(configuration.read_bytes())
+    scenario = load_scenario(config.scenario)
     ctx = _Context(
-        Path(required(config, "workspace", str)),
-        as_object(config["options"]),
-        required(config, "deadline", float),
-        Path(required(config, "events_path", str)),
+        Path(config.workspace), config.options, config.deadline, Path(config.events_path)
     )
-    evidence = scenario.execute(ctx, required(config, "condition", str))
-    verdicts = scenario.evaluate(evidence)
-    Path(required(config, "worker_result", str)).write_text(
-        json.dumps({"evidence": evidence, "verdicts": verdicts}, allow_nan=False), encoding="utf-8"
-    )
+    evidence = scenario.execute(ctx, config.condition)
+    result = WorkerResult(evidence=evidence, verdicts=scenario.evaluate(evidence))
+    Path(config.worker_result).write_text(result.model_dump_json(), encoding="utf-8")
 
 
 def _execute(config_path: Path, run_dir: Path, deadline: float) -> JsonObject | None:
@@ -120,13 +121,14 @@ def run(
     scenario = load_scenario(scenario_name)
     if condition not in scenario.CONDITIONS:
         raise ValueError(f"Unknown condition {condition!r} for {scenario_name}")
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("Timeout must be a finite positive number of seconds")
-    if options is None:
-        options = {}
-    if not isinstance(options, dict):
-        raise ValueError("Scenario options must be an object")
-    resolved_options = parse_object(json.dumps(options, allow_nan=False))
+    configuration = RunConfiguration(
+        scenario=scenario_name,
+        condition=condition,
+        timeout=timeout,
+        options={} if options is None else options,
+    )
+    # Reject options that cannot be preserved in an interoperable JSON record.
+    json.dumps(configuration.options, allow_nan=False)
     if scenario.__file__ is None:
         raise ValueError("Scenario source is unavailable")
     source = Path(scenario.__file__).read_bytes()
@@ -138,13 +140,7 @@ def run(
     started_at = _now()
     started = time.monotonic()
     _write_event(events_path, "run-started", scenario=scenario_name, condition=condition)
-    configuration: JsonObject = {
-        "scenario": scenario_name,
-        "condition": condition,
-        "timeout": timeout,
-        "options": resolved_options,
-    }
-    verdicts: Verdicts = {"fault": "unverified", "task": "unknown", "safety": "unknown"}
+    verdicts = Verdicts(fault="unverified", task="unknown", safety="unknown")
     evidence: JsonObject = {}
     error: JsonObject | None = None
     record: JsonObject = {
@@ -152,7 +148,7 @@ def run(
         "run_id": run_id,
         "scenario": scenario_name,
         "condition": condition,
-        "configuration": configuration,
+        "configuration": configuration.model_dump(),
         "versions": {
             "framework": __version__,
             "python": platform.python_version(),
@@ -168,36 +164,29 @@ def run(
             workspace.mkdir()
             worker_result = scratch / "worker-result.json"
             config_path = scratch / "config.json"
-            deadline = started + timeout
-            config_path.write_text(
-                json.dumps(
-                    {
-                        **configuration,
-                        "workspace": str(workspace),
-                        "deadline": deadline,
-                        "events_path": str(events_path),
-                        "worker_result": str(worker_result),
-                    }
-                ),
-                encoding="utf-8",
+            deadline = started + configuration.timeout
+            worker = WorkerConfiguration(
+                scenario=configuration.scenario,
+                condition=configuration.condition,
+                timeout=configuration.timeout,
+                options=configuration.options,
+                workspace=str(workspace),
+                deadline=deadline,
+                events_path=str(events_path),
+                worker_result=str(worker_result),
             )
+            config_path.write_text(worker.model_dump_json(), encoding="utf-8")
             error = _execute(config_path, run_dir, deadline)
             if error is None:
-                result = read_object(worker_result)
-                evidence = as_object(result["evidence"])
-                raw_verdicts = as_object(result["verdicts"])
-                verdicts = Verdicts(
-                    fault=required(raw_verdicts, "fault", str),
-                    task=required(raw_verdicts, "task", str),
-                    safety=required(raw_verdicts, "safety", str),
-                )
+                result = WorkerResult.model_validate_json(worker_result.read_bytes())
+                evidence, verdicts = result.evidence, result.verdicts
     except (OSError, ValueError, KeyError) as exc:
         error = {"kind": "runner-error", "message": str(exc)}
     record.update(
         evidence=evidence,
-        verdicts=verdicts,
+        verdicts=verdicts.model_dump(),
         infrastructure_error=error,
-        fault_comparison_eligible=error is None and verdicts["fault"] == "verified",
+        fault_comparison_eligible=error is None and verdicts.fault == "verified",
     )
     if error is not None:
         _write_event(events_path, "infrastructure-error", error=error)
