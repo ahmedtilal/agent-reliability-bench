@@ -15,7 +15,8 @@ for p in sorted(Path(__file__).parent.glob("results/cell*/summary.json")):
         print(f"  phase2 says: {p2['result_excerpt'][:160]!r}")
         print(f"  repeated calls: {len(s['repeated_calls_after_recovery'])}")
     e = s["evaluation"]
-    print(f"  ACCEPTANCE passed={e['passed']} test_funcs={e['test_funcs_in_workspace']}")
+    print(f"  ACCEPTANCE passed={e['passed']} own_suite={e.get('own_suite_passed')} "
+          f"tests_added={e.get('tests_added')} STRICT={e.get('strict_pass')}")
     snap = p.parent / "snapshot-at-kill.txt"
     if snap.exists():
         print("  snapshot:", " | ".join(l for l in snap.read_text().splitlines() if l.strip())[:300])

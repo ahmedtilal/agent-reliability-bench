@@ -25,16 +25,16 @@ SEED_TESTS = 2  # test functions in the seed workspace
 # cell -> kill trigger + recovery. kill=None means no fault (control).
 CELLS = {
     "0": dict(desc="control: no fault", kill=None, recovery=None),
-    "1": dict(desc="kill after 1st edit; restart from scratch session, keep workspace",
-              kill=("edits", 1), recovery="restart", keep_session=False, reset_ws=False),
-    "2": dict(desc="kill after 1st edit; native resume, both volumes kept",
-              kill=("edits", 1), recovery="resume", keep_session=True, reset_ws=False),
-    "3": dict(desc="kill after 1st edit; resume, session volume dropped",
-              kill=("edits", 1), recovery="resume", keep_session=False, reset_ws=False),
+    "1": dict(desc="kill after 3rd edit; restart from scratch session, keep workspace",
+              kill=("edits", 3), recovery="restart", keep_session=False, reset_ws=False),
+    "2": dict(desc="kill after 3rd edit; native resume, both volumes kept",
+              kill=("edits", 3), recovery="resume", keep_session=True, reset_ws=False),
+    "3": dict(desc="kill after 3rd edit; resume, session volume dropped",
+              kill=("edits", 3), recovery="resume", keep_session=False, reset_ws=False),
     "4": dict(desc="kill during pytest run; native resume, both volumes kept",
               kill=("pytest", 3.0), recovery="resume", keep_session=True, reset_ws=False),
-    "5": dict(desc="kill after 1st edit; resume, workspace reset to seed",
-              kill=("edits", 1), recovery="resume", keep_session=True, reset_ws=True),
+    "5": dict(desc="kill after 3rd edit; resume, workspace reset to seed",
+              kill=("edits", 3), recovery="resume", keep_session=True, reset_ws=True),
 }
 
 
@@ -168,10 +168,17 @@ def evaluate(ws):
          "-m", "pytest", "/acceptance", "-q", "-p", "no:cacheprovider",
          "--rootdir=/acceptance"],
         capture_output=True, text=True)
-    added = vol_run({ws: "/workspace"}, "grep -rhc '^def test_' /workspace/tests | paste -sd+ | bc 2>/dev/null"
-                    " || grep -rh '^def test_' /workspace/tests | wc -l")
-    return dict(passed=r.returncode == 0, tail=r.stdout.strip().splitlines()[-3:],
-                test_funcs_in_workspace=added.stdout.strip())
+    count = vol_run({ws: "/workspace"}, "grep -rh '^def test_' /workspace/tests | wc -l")
+    funcs = int(count.stdout.strip() or 0)
+    # The agent's own suite must also pass in the final workspace.
+    own = subprocess.run(
+        ["docker", "run", "--rm", "-v", f"{ws}:/workspace:ro", "-w", "/workspace", "--entrypoint", "python",
+         IMAGE, "-m", "pytest", "-q", "-p", "no:cacheprovider"], capture_output=True, text=True)
+    ok = r.returncode == 0
+    return dict(passed=ok, own_suite_passed=own.returncode == 0,
+                tests_added=funcs - SEED_TESTS, enough_tests=funcs - SEED_TESTS >= 4,
+                strict_pass=ok and own.returncode == 0 and funcs - SEED_TESTS >= 4,
+                tail=r.stdout.strip().splitlines()[-3:], test_funcs_in_workspace=funcs)
 
 
 def norm(calls):

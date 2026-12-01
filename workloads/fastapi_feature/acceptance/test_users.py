@@ -33,3 +33,15 @@ def test_get_user():
 
 def test_unknown_user():
     assert client.get("/users/999999").status_code == 404
+
+
+def test_delete_user():
+    uid = client.post("/users", json={"email": "d@example.com", "name": "D"}).json()["id"]
+    assert client.delete(f"/users/{uid}").status_code == 204
+    assert client.get(f"/users/{uid}").status_code == 404
+    assert client.delete(f"/users/{uid}").status_code == 404
+
+
+def test_modules_exist():
+    import app.schemas  # noqa: F401
+    import app.store  # noqa: F401
