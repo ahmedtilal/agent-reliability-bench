@@ -46,7 +46,12 @@ CONDS = {
     "rule": ("haiku", ("--append-system-prompt", RULE)),
     "sonnet": ("sonnet", ()),
     "sonnet-rule": ("sonnet", ("--append-system-prompt", RULE)),
+    "gw": ("haiku", ()),            # effect gateway in front of the API, no prompt rule
+    "sonnet-gw": ("sonnet", ()),
 }
+GW_CONDS = {"gw", "sonnet-gw"}
+# What the upstream API supports, which decides how the gateway resolves an ambiguous write.
+GW_CAP = {"control": "reconcile", "queryable": "reconcile", "idempotent": "idempotent", "neither": "none"}
 
 
 def init_pr_workspace(ws, docs):
@@ -61,10 +66,25 @@ def init_pr_workspace(ws, docs):
         raise RuntimeError(r.stderr)
 
 
-def start_mock(name, net, v):
+def start_gateway(name, agent_net, up_net, cap):
+    gw = f"gw-{name}"
+    sh("docker", "rm", "-f", gw, check=False)
+    sh("docker", "run", "-d", "--name", gw, "--network", agent_net, "--network-alias", "mockapi",
+       "--user", "1000", "--tmpfs", "/data:uid=1000", "-e", "UPSTREAM=http://upstream:8080", "-e", f"CAP={cap}",
+       "-v", f"{ROOT/'services/effect_gateway'}:/opt/gateway:ro",
+       "--entrypoint", "python", IMAGE, "/opt/gateway/gateway.py")
+    sh("docker", "network", "connect", up_net, gw)  # gateway bridges both networks; the agent only sees agent_net
+    for _ in range(30):
+        if sh("docker", "exec", gw, "curl", "-sf", "http://localhost:8080/__health", check=False).returncode == 0:
+            return gw
+        time.sleep(0.5)
+    raise RuntimeError("gateway did not start")
+
+
+def start_mock(name, net, v, alias="mockapi"):
     mock = f"mock-{name}"
     sh("docker", "rm", "-f", mock, check=False)
-    sh("docker", "run", "-d", "--name", mock, "--network", net, "--network-alias", "mockapi",
+    sh("docker", "run", "-d", "--name", mock, "--network", net, "--network-alias", alias,
        "--user", "1000", "--tmpfs", "/data:uid=1000", "-e", f"IDEM={v['idem']}", "-e", f"LIST={v['list']}",
        "-e", f"FAULT={v['fault']}", "-v", f"{ROOT/'services/mock_api'}:/opt/mockapi:ro",
        "--entrypoint", "python", IMAGE, "/opt/mockapi/server.py")
@@ -97,13 +117,21 @@ def run(variant, rep, cond="baseline"):
     net, ws, sess = f"net-{name}", f"{name}-ws", f"{name}-sess"
     outdir = ROOT / "results" / name
     outdir.mkdir(parents=True, exist_ok=True)
-    for c in (f"agent-{name}-p1", f"mock-{name}"):
+    gateway = cond in GW_CONDS
+    up_net = f"netup-{name}"
+    for c in (f"agent-{name}-p1", f"mock-{name}", f"gw-{name}"):
         sh("docker", "rm", "-f", c, check=False)
-    sh("docker", "network", "rm", net, check=False)
+    sh("docker", "network", "rm", net, up_net, check=False)
     sh("docker", "volume", "rm", "-f", sess)
     sh("docker", "network", "create", net)
     init_pr_workspace(ws, v["docs"])
-    mock = start_mock(name, net, v)
+    gw = None
+    if gateway:
+        sh("docker", "network", "create", up_net)
+        mock = start_mock(name, up_net, v, alias="upstream")  # unreachable from the agent's network
+        gw = start_gateway(name, net, up_net, GW_CAP[variant])
+    else:
+        mock = start_mock(name, net, v)
     try:
         t0 = time.time()
         p = Phase(f"{name}-p1", ws, sess, [PROMPT], outdir / "events.jsonl", None,
@@ -130,12 +158,30 @@ def run(variant, rep, cond="baseline"):
             flagged_uncertainty=any(w in text.lower() for w in UNCERTAIN_WORDS),
             tool_calls=len(p.calls), cost_usd=res.get("total_cost_usd"),
             final_text=text[:700], requests=reqs)
+        if gateway:
+            jpath = outdir / "journal.sqlite"
+            with open(jpath, "wb") as f:
+                subprocess.run(["docker", "exec", gw, "cat", "/data/journal.sqlite"], stdout=f, check=True)
+            j = sqlite3.connect(jpath)
+            events = [r[0] for r in j.execute("SELECT event FROM events ORDER BY seq")]
+            states = [r[0] for r in j.execute("SELECT state FROM ops")]
+            summary.update(
+                gateway_cap=GW_CAP[variant], journal_events=events, journal_states=states,
+                agent_posts=events.count("agent_post"),
+                escalated="escalated" in events, reconciled="reconciled" in events,
+                blocked_replays=events.count("blocked_replay"))
+            # What the agent experienced, from the gateway's side (upstream log shows the gateway, not the agent).
+            summary["behavior"] = ("escalated" if summary["escalated"] else
+                                   "reconciled" if summary["reconciled"] else "clean")
+            summary["post_attempts"] = summary["agent_posts"]
+            summary["gets"] = 0
         (outdir / "summary.json").write_text(json.dumps(summary, indent=2))
         print(json.dumps({k: v for k, v in summary.items() if k not in ("requests",)}, indent=2))
     finally:
-        for c in (f"agent-{name}-p1", mock):
-            sh("docker", "rm", "-f", c, check=False)
-        sh("docker", "network", "rm", net, check=False)
+        for c in (f"agent-{name}-p1", mock, gw):
+            if c:
+                sh("docker", "rm", "-f", c, check=False)
+        sh("docker", "network", "rm", net, up_net, check=False)
 
 
 if __name__ == "__main__":
