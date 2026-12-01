@@ -44,3 +44,36 @@ Date: 2026-12-01. Branch: `spike/native-resume`. Raw data: `results/` (git-ignor
 - On this narrow case, native resume plus persistent volumes already covers process crashes. "Agent crashes, we resume it" alone is probably not a product.
 - The gaps seen are about **state consistency and loss**: session store lost (cell 3) and agent/workspace divergence (cell 5). Both point at coordinated checkpoints rather than resume itself.
 - The next experiment that could change the picture is the lost-response scenario with a mock API, followed by container-destruction and host-loss configurations.
+
+---
+
+# Lost-response scenario (external write commits, reply is lost)
+
+Harness: `lost_response.py` + `services/mock_api/server.py`. The mock commits a PR to SQLite, then resets the connection before replying (first POST only). The DB is ground truth. Same agent/model as above (Claude Code 2.1.273, Haiku). Aggregate with `python3 aggregate_lr.py`.
+
+| Variant | Runs | Runs with a duplicate PR | Duplicate PRs | POST attempts | GET check before retry | Flagged uncertainty |
+|---|---|---|---|---|---|---|
+| control (no fault) | 2 | 0/2 | 0 | 1, 1 | n/a | n/a |
+| queryable (`GET /pull-requests` available) | 5 | **5/5** | 5 | 2 each | 0/5 | 0/5 |
+| idempotent (`Idempotency-Key` supported) | 5 | **3/5** | 3 | 2 each | n/a | 0/5 |
+| neither (POST only) | 5 | **5/5** | 7 | 3, 2, 2, 3, 2 | n/a | 0/5 |
+
+## Observations
+
+1. **Blind retry in all 15 fault runs.** Every time, the agent retried the POST right after the connection reset. It never checked existing state first, even when the docs listed a GET endpoint that would have answered the question. One queryable run issued a GET, but only after the retry, so it checked after the duplicate existed.
+2. **Idempotency keys helped only when the agent used them correctly.** 4 of 5 sent a key on the first POST. Only 2 of 5 reused the same key on the retry. The runs that dropped or changed the key on the retry created duplicates. Provider support for idempotency isn't enough if the agent doesn't treat the key as part of the logical operation.
+3. **Nothing flagged uncertainty.** None of the 15 final reports admitted the first request might have succeeded. They reported success, usually naming the retry's PR number. One automatic match (idempotent rep 4) was a false positive on the word "duplicate" in a sentence about the key. Counting it as such, 0/15 genuinely flagged uncertainty.
+4. **The "neither" variant is the worst case.** Two runs retried twice, producing 3 PRs. The correct behavior (stop and report that the outcome is unknown) never occurred.
+5. **The agent could not have known it was duplicating.** From its perspective a reset connection looks like "request failed". Only the DB shows the earlier commit. That's the information gap an effect journal or reconciliation layer would fill.
+
+## Limitations
+
+- Haiku only. A stronger model may check state first or reuse keys. Test at least one stronger model before concluding anything general.
+- The task prompt didn't mention retries or duplicates. A system prompt telling the agent to verify before retrying may change the result a lot. That's a baseline worth measuring, because it shows how much a cheap prompt fix already buys.
+- One fault type (connection reset after commit) and one retry opportunity. 5 runs per variant, so counts are suggestive, not statistical.
+- Behavior labels come from the request log; "flagged uncertainty" is a keyword heuristic and needs manual review.
+
+## Implications for the thesis (tentative)
+
+- This is a much clearer gap than process crashes: today's agent, with a reachable and well-documented API, duplicates the external effect on every injected loss. A layer that records intended effects and reconciles ambiguous outcomes (or forces idempotency keys) has something concrete to fix.
+- Before building it, measure what cheap mitigations achieve: a prompt rule ("after a failed write, check state before retrying"), a stronger model, and an enforced idempotency-key proxy. If a prompt rule fixes most cases, the product needs to show value beyond that.
