@@ -1,6 +1,5 @@
 """Compare native resume with a new session after the same interruption."""
 
-import argparse
 import json
 import select
 import signal
@@ -10,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Literal
 
+import typer
 from pydantic import Field
 
 from agent_reliability_bench.contracts import (
@@ -77,10 +77,10 @@ def _scripted_agent(
     workspace: Path,
     session_dir: Path,
     *,
-    resume: bool,
-    wait_for_controller: bool,
-    omit_result: bool,
-    wrong_output: bool,
+    resume: Annotated[bool, typer.Option("--resume")] = False,
+    wait_for_controller: Annotated[bool, typer.Option("--barrier")] = False,
+    omit_result: Annotated[bool, typer.Option("--omit-result")] = False,
+    wrong_output: Annotated[bool, typer.Option("--wrong-output")] = False,
 ) -> None:
     """Stand in for an agent whose conversation state lives outside its workspace."""
     session_path = session_dir / "session.json"
@@ -306,19 +306,4 @@ def evaluate(evidence: JsonObject) -> Verdicts:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("workspace", type=Path)
-    parser.add_argument("session_dir", type=Path)
-    parser.add_argument("--barrier", action="store_true")
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--omit-result", action="store_true")
-    parser.add_argument("--wrong-output", action="store_true")
-    args = parser.parse_args()
-    _scripted_agent(
-        args.workspace,
-        args.session_dir,
-        resume=args.resume,
-        wait_for_controller=args.barrier,
-        omit_result=args.omit_result,
-        wrong_output=args.wrong_output,
-    )
+    typer.run(_scripted_agent)

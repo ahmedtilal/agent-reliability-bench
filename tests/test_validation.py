@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from typer.testing import CliRunner
 
-from agent_reliability_bench.__main__ import main
+from agent_reliability_bench.__main__ import app
 from agent_reliability_bench.contracts import as_object, objects, read_object
 from agent_reliability_bench.rescore import rescore
 from agent_reliability_bench.runner import run
@@ -16,7 +17,6 @@ from agent_reliability_bench.runner import run
 )
 def test_invalid_experiment_is_rejected_before_starting_a_run(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
     field: str,
     value: object,
 ) -> None:
@@ -25,11 +25,10 @@ def test_invalid_experiment_is_rejected_before_starting_a_run(
     config.write_text(json.dumps(settings), encoding="utf-8")
     results = tmp_path / "runs"
 
-    with pytest.raises(SystemExit) as error:
-        main(["run", str(config), "--output", str(results)])
+    result = CliRunner().invoke(app, ["run", str(config), "--output", str(results)])
 
-    assert error.value.code == 2
-    assert field in capsys.readouterr().err
+    assert result.exit_code == 2
+    assert field in result.stderr
     assert not results.exists()
 
 
