@@ -148,3 +148,41 @@ Same harness, three added conditions (`--cond`): `rule` (Haiku plus a system-pro
 
 - The effect-gateway piece of the thesis holds up on its narrowest case: enforcement at the boundary beat every prompt-level mitigation tested, and it removed the model/prompt dependence.
 - The honest unknowns are the ones above: real provider semantics (GitHub first, since the thesis starts there), how many integrations need hand-written reconcilers, and whether customers would pay for this rather than adopt idempotency keys themselves.
+
+---
+
+# Real GitHub: issue creation with a lost response
+
+Harness: `github_issue.py`, gateway in `services/effect_gateway/`. Target: a private throwaway repo. Task: file one issue with a unique title via the GitHub REST API at an address that is really the proxy (the proxy holds the token; the agent never sees it). Fault: the proxy lets GitHub commit the issue, then drops the reply (reset to the agent in `baseline`, ambiguous result inside the gateway in `gateway`). GitHub issue creation has no idempotency key and no native duplicate guard, so a blind retry makes a second issue. Ground truth is GitHub's own issue list, read after it settles. Aggregate with `python3 aggregate_gh.py`; `python3 recount_gh.py` rebuilds settled counts.
+
+| Condition | Runs | Runs with a duplicate issue | Agent POSTs |
+|---|---|---|---|
+| baseline (Haiku, proxy only) | 5 | **5/5** | 2 each |
+| baseline (Sonnet) | 3 | **3/3** | 2 each |
+| gateway-naive (Haiku): single list read, "not listed" = "not created" | 5 | **5/5** | 1 each |
+| gateway-naive (Sonnet) | 3 | **3/3** | 1 each |
+| gateway (Haiku): poll up to 30 s, then escalate rather than retry | 5 | **0/5** | 1 each |
+| gateway (Sonnet) | 3 | **0/3** | 1 each |
+
+In all 8 fixed-gateway runs the gateway found the issue created by the faulted request and returned it, so the agent saw a normal success for that one issue. Whole runs took 14 to 26 seconds.
+
+## Observations
+
+1. **The real API broke the naive design, and the local fake hid it.** GitHub's list endpoint lags a just-committed create. The first gateway read the list once, did not see the issue, concluded "not created" and retried, producing a duplicate in 8 of 8 runs, even though the agent made only one POST. Against a strongly consistent fake it had worked. This is the "reconciliation trusts the list endpoint" risk from the earlier limitations, and it was real.
+2. **Absence is not evidence of non-creation under eventual consistency.** The fix was to poll for a bounded time and, if the issue still isn't visible, escalate (never retry). With that change the gateway reconciled 8 of 8.
+3. **Baseline duplicates on real GitHub, every time** (8 of 8), matching the mock results. Both models retried blindly, consistent with the earlier scenarios.
+4. **My own evaluation was wrong at first, for the same reason.** The first-round counts were read before GitHub's list settled and undercounted (e.g. baseline looked like 2 of 5). Recounting after settling showed 2 issues in every run. The harness now polls until the count is stable, and the old numbers are kept in each summary as `issues_at_eval`.
+
+## Limitations
+
+- One repo, one effect (create issue), one fault (reply lost after commit). Small samples (3 to 5). The gateway waits up to 30 s, and I didn't measure how long GitHub's list actually lags, only that 30 s was enough 8 of 8 times.
+- The fault is injected at the proxy, not on the network path to GitHub, so it tests the gateway's logic, not TLS or timeout behaviour.
+- Matching by exact title works because the task gives a unique title. Real tasks with non-unique titles, or concurrent agents filing similar issues, would make reconcile ambiguous.
+- Pull requests are untested. GitHub rejects a second PR for the same head and base, so it has its own native guard and needs a different design.
+- The escalation path was exercised on the mock but not on real GitHub, because no run needed it.
+
+## Implications for the thesis (tentative)
+
+- The effect-gateway idea survived contact with a real API, but only after a real-API-specific fix. Expect each integration to need its own consistency model and reconcile policy; that is the "provider-specific reconciliation adapters" part of the thesis, and this run is concrete evidence that it is real work and not a configuration detail.
+- The cheapest safe default when you cannot verify is to escalate. The gateway's value here comes as much from refusing to guess as from clever dedupe.
+- Next: pull requests (native dedupe, branches to push), and an experiment with eventual-consistency lag longer than the wait window to exercise the escalation path on real GitHub.
