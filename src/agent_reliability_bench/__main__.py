@@ -1,34 +1,43 @@
 """Run named experiments and rescore their saved records."""
 
 import argparse
-import json
+from collections.abc import Sequence
 from pathlib import Path
 
+from .contracts import JsonObject, as_object, read_object
 from .rescore import rescore
 from .runner import run
 from .scenarios import SCENARIOS, load_scenario
 
 
-def _experiment(path):
-    config = json.loads(path.read_text(encoding="utf-8"))
+def _experiment(path: Path) -> tuple[str, list[str], int, float, JsonObject]:
+    config = read_object(path)
     allowed = {"scenario", "conditions", "repetitions", "timeout_seconds", "options"}
-    if not isinstance(config, dict) or config.keys() - allowed:
-        raise ValueError("Expected an experiment object with scenario, conditions and optional run settings")
+    if config.keys() - allowed:
+        raise ValueError(
+            "Expected an experiment object with scenario, conditions and optional run settings"
+        )
     name, conditions = config.get("scenario"), config.get("conditions")
     if not isinstance(name, str) or not isinstance(conditions, list) or not conditions:
         raise ValueError("Select a scenario and at least one condition")
     supported = load_scenario(name).CONDITIONS
-    if any(not isinstance(condition, str) or condition not in supported for condition in conditions):
-        raise ValueError(f"Unknown condition for {name}. Choose from {', '.join(supported)}.")
-    if len(set(conditions)) != len(conditions):
+    selected: list[str] = []
+    for condition in conditions:
+        if not isinstance(condition, str) or condition not in supported:
+            raise ValueError(f"Unknown condition for {name}. Choose from {', '.join(supported)}.")
+        selected.append(condition)
+    if len(set(selected)) != len(selected):
         raise ValueError("List each condition once and use repetitions to repeat it")
     repetitions = config.get("repetitions", 1)
     if type(repetitions) is not int or repetitions < 1:
         raise ValueError("Repetitions must be a positive integer")
-    return name, conditions, repetitions, config.get("timeout_seconds", 10), config.get("options", {})
+    timeout = config.get("timeout_seconds", 10)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError("Timeout must be a finite positive number of seconds")
+    return name, selected, repetitions, timeout, as_object(config.get("options", {}))
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="list available scenarios and conditions")
@@ -52,12 +61,14 @@ def main(argv=None):
         for condition in conditions:
             for _ in range(repetitions):
                 run_dir = run(name, condition, args.output, timeout=timeout, options=options)
-                record = json.loads((run_dir / "record.json").read_text(encoding="utf-8"))
-                verdicts = " ".join(f"{key}={value}" for key, value in record["verdicts"].items())
+                record = read_object(run_dir / "record.json")
+                verdicts = " ".join(
+                    f"{key}={value}" for key, value in as_object(record["verdicts"]).items()
+                )
                 print(f"{condition}\t{verdicts}\t{run_dir}")
                 failed = failed or record["infrastructure_error"] is not None
         return int(failed)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
 
 

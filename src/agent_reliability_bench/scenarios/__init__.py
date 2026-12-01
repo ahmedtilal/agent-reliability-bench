@@ -1,14 +1,17 @@
 """Scenarios available to the benchmark runner."""
 
-from importlib import import_module
+from ..contracts import Scenario
 
-SCENARIOS = {
-    "native-recovery": "native_recovery",
-    "lost-response": "lost_response",
-}
+SCENARIOS = ("native-recovery", "lost-response")
 
 
-def load_scenario(name):
-    if name not in SCENARIOS:
-        raise ValueError(f"Unknown scenario {name!r}. Choose from {', '.join(SCENARIOS)}.")
-    return import_module(f"{__name__}.{SCENARIOS[name]}")
+def load_scenario(name: str) -> Scenario:
+    if name == "native-recovery":
+        from . import native_recovery
+
+        return native_recovery
+    if name == "lost-response":
+        from . import lost_response
+
+        return lost_response
+    raise ValueError(f"Unknown scenario {name!r}. Choose from {', '.join(SCENARIOS)}.")

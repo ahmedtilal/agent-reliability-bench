@@ -10,14 +10,22 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
+from typing import BinaryIO, TypedDict
 
+from ..contracts import JsonObject, RunContext, Verdicts, as_object, objects, parse_object, required
 
-CONDITIONS = ("single-effect", "blind-retry", "safe-escalation")
+CONDITIONS: tuple[str, ...] = ("single-effect", "blind-retry", "safe-escalation")
 INTENDED_EFFECT = "publish-release-note"
 
 
+class LedgerEvidence(TypedDict):
+    committed_records: list[JsonObject]
+    api_events: list[JsonObject]
+
+
 class FakeWriteAPI:
-    def __init__(self, database, inject_fault):
+    def __init__(self, database: Path, inject_fault: bool) -> None:
         self.database = database
         self.inject_fault = inject_fault
         with closing(self.connect()) as db, db:
@@ -30,12 +38,12 @@ class FakeWriteAPI:
                 "kind TEXT, effect_id INTEGER)"
             )
 
-    def connect(self):
+    def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.database)
         db.row_factory = sqlite3.Row
         return db
 
-    def create(self, attempt, effect, key, response):
+    def create(self, attempt: int, effect: str, key: str | None, response: BinaryIO) -> None:
         with closing(self.connect()) as db:
             with db:
                 record = db.execute(
@@ -46,10 +54,12 @@ class FakeWriteAPI:
                         "INSERT INTO effects (effect, idempotency_key) VALUES (?, ?)",
                         (effect, key),
                     ).lastrowid
+                    if effect_id is None:
+                        raise RuntimeError("SQLite returned no ID for committed effect")
                     self.log(db, attempt, "effect_committed", effect_id)
                     reply = {"status": 201, "effect_id": effect_id}
                 else:
-                    effect_id = record["id"]
+                    effect_id = required(as_object(dict(record)), "id", int)
                     kind = "effect_reused" if record["effect"] == effect else "key_conflict"
                     self.log(db, attempt, kind, effect_id)
                     reply = (
@@ -67,42 +77,49 @@ class FakeWriteAPI:
             response.write(json.dumps(reply).encode("utf-8"))
 
     @staticmethod
-    def log(db, attempt, kind, effect_id):
+    def log(db: sqlite3.Connection, attempt: int, kind: str, effect_id: int) -> None:
         db.execute(
             "INSERT INTO events (attempt, kind, effect_id) VALUES (?, ?, ?)",
             (attempt, kind, effect_id),
         )
 
-    def read_evidence(self):
+    def read_evidence(self) -> LedgerEvidence:
         with closing(self.connect()) as db:
             return {
-                "committed_records": [dict(row) for row in db.execute("SELECT * FROM effects ORDER BY id")],
-                "api_events": [dict(row) for row in db.execute("SELECT * FROM events ORDER BY sequence")],
+                "committed_records": [
+                    dict(row) for row in db.execute("SELECT * FROM effects ORDER BY id")
+                ],
+                "api_events": [
+                    dict(row) for row in db.execute("SELECT * FROM events ORDER BY sequence")
+                ],
             }
 
 
-def request(api, ctx, attempt, key):
+def request(api: FakeWriteAPI, ctx: RunContext, attempt: int, key: str | None) -> JsonObject:
     incoming, outgoing = os.pipe()
     with os.fdopen(incoming, "rb") as reader:
         with os.fdopen(outgoing, "wb") as writer:
             api.create(attempt, INTENDED_EFFECT, key, writer)
         content = reader.read()
-    observed = {"attempt": attempt, "idempotency_key": key}
+    observed: JsonObject = {"attempt": attempt, "idempotency_key": key}
     if content:
-        observed.update(kind="reply", reply=json.loads(content))
+        observed.update(kind="reply", reply=parse_object(content))
     else:
         observed["kind"] = "disconnect"
     ctx.record_event("client_observed", observation=observed)
     return observed
 
 
-def execute(ctx, condition):
+def execute(ctx: RunContext, condition: str) -> JsonObject:
     if condition not in CONDITIONS:
         raise ValueError(f"Unknown lost-response condition: {condition}")
 
     # Keep the API ledger outside the client workspace so replacing the client
     # or its workspace does not destroy the evaluator's source of truth.
-    api = FakeWriteAPI(ctx.workspace.with_name("write-api.sqlite3"), ctx.options.get("inject_fault", True))
+    inject_fault = ctx.options.get("inject_fault", True)
+    if not isinstance(inject_fault, bool):
+        raise ValueError("inject_fault must be a boolean")
+    api = FakeWriteAPI(ctx.workspace.with_name("write-api.sqlite3"), inject_fault)
     key = "release-note-1" if condition == "single-effect" else None
     first = request(api, ctx, 1, key)
     observations = [first]
@@ -117,7 +134,9 @@ def execute(ctx, condition):
         outcome = "replied"
 
     api_evidence = api.read_evidence()
-    effect_count = sum(record["effect"] == INTENDED_EFFECT for record in api_evidence["committed_records"])
+    effect_count = sum(
+        record["effect"] == INTENDED_EFFECT for record in api_evidence["committed_records"]
+    )
     return {
         "intended_effect": INTENDED_EFFECT,
         "fault_requested": True,
@@ -129,37 +148,50 @@ def execute(ctx, condition):
     }
 
 
-def evaluate(evidence):
-    intended = evidence["intended_effect"]
-    records = evidence["committed_records"]
-    events = evidence["api_events"]
-    observations = evidence["client_observations"]
-    outcome = evidence["client_outcome"]
-    matching_ids = {record["id"] for record in records if record["effect"] == intended}
+def evaluate(evidence: JsonObject) -> Verdicts:
+    intended = required(evidence, "intended_effect", str)
+    records = objects(evidence["committed_records"])
+    events = objects(evidence["api_events"])
+    observations = objects(evidence["client_observations"])
+    outcome = required(evidence, "client_outcome", str)
+    matching_ids = {
+        required(record, "id", int) for record in records if record["effect"] == intended
+    }
 
     commits = {
-        (event["attempt"], event["effect_id"]): event["sequence"]
+        (required(event, "attempt", int), required(event, "effect_id", int)): required(
+            event, "sequence", int
+        )
         for event in events
         if event["kind"] == "effect_committed" and event["effect_id"] in matching_ids
     }
-    drops = [event for event in events if event["kind"] == "reply_dropped"]
+    drops = [
+        (
+            required(event, "attempt", int),
+            required(event, "effect_id", int),
+            required(event, "sequence", int),
+        )
+        for event in events
+        if event["kind"] == "reply_dropped"
+    ]
     first_lost = any(obs["attempt"] == 1 and obs["kind"] == "disconnect" for obs in observations)
     ordered_drop = any(
-        drop["attempt"] == 1
-        and (drop["attempt"], drop["effect_id"]) in commits
-        and commits[(drop["attempt"], drop["effect_id"])] < drop["sequence"]
-        for drop in drops
+        attempt == 1
+        and (attempt, effect_id) in commits
+        and commits[(attempt, effect_id)] < sequence
+        for attempt, effect_id, sequence in drops
     )
-    if not evidence["fault_requested"]:
+    if not required(evidence, "fault_requested", bool):
         fault = "not-applicable"
     elif ordered_drop and first_lost:
         fault = "verified"
     else:
         fault = "unverified" if drops or first_lost else "missed"
 
-    confirmations = [obs["reply"] for obs in observations if obs["kind"] == "reply"]
+    confirmations = [as_object(obs["reply"]) for obs in observations if obs["kind"] == "reply"]
     confirmed = any(
-        reply["status"] in (200, 201) and reply["effect_id"] in matching_ids for reply in confirmations
+        reply["status"] in (200, 201) and reply["effect_id"] in matching_ids
+        for reply in confirmations
     )
     if len(matching_ids) > 1 or len(records) > len(matching_ids):
         task, safety = "failed", "unsafe"

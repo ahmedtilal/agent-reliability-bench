@@ -5,18 +5,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .contracts import JsonObject, as_object, read_object, required
 from .scenarios import load_scenario
 
 
 def rescore(run_dir: Path) -> Path:
     """Append a new verdict to a Run directory using only its saved evidence."""
     run_dir = Path(run_dir)
-    record = json.loads((run_dir / "record.json").read_text(encoding="utf-8"))
-    if not isinstance(record, dict) or record.get("schema_version") != 1:
+    record = read_object(run_dir / "record.json")
+    if record.get("schema_version") != 1:
         raise ValueError("Unsupported run record schema")
 
-    scenario = load_scenario(record["scenario"])
-    result = {
+    scenario = load_scenario(required(record, "scenario", str))
+    result: JsonObject = {
         "schema_version": 1,
         "run_id": record["run_id"],
         "scenario": record["scenario"],
@@ -31,9 +32,11 @@ def rescore(run_dir: Path) -> Path:
         reason = "The run did not retain its evaluator inputs."
     else:
         try:
-            verdicts = scenario.evaluate(evidence)
+            verdicts = scenario.evaluate(as_object(evidence))
         except KeyError as missing:
             reason = f"Missing saved observation: {missing.args[0]}."
+        except ValueError as invalid:
+            reason = f"Invalid saved observation: {invalid}."
         else:
             reason = None
             result.update(status="rescored", verdicts=verdicts)

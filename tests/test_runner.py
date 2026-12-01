@@ -1,26 +1,29 @@
-import json
 import tempfile
-import unittest
 from pathlib import Path
-from unittest.mock import patch
 
+import pytest
+
+from agent_reliability_bench.contracts import as_object, objects, read_object
 from agent_reliability_bench.runner import run
 
 
-class RunnerTests(unittest.TestCase):
-    def test_deadline_retains_diagnostics_and_removes_temporary_workspace(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            scratch = root / "scratch"
-            scratch.mkdir()
-            with patch.object(tempfile, "tempdir", str(scratch)):
-                # The worker cannot even start Python before this budget expires.
-                run_dir = run("native-recovery", "native-resume", root / "runs", timeout=0.000001)
-            result = json.loads((run_dir / "record.json").read_text())
-            self.assertEqual(result["infrastructure_error"]["kind"], "timeout")
-            self.assertEqual(result["verdicts"], {"fault": "unverified", "task": "unknown", "safety": "unknown"})
-            self.assertFalse(result["fault_comparison_eligible"])
-            self.assertEqual([event["kind"] for event in result["events"]],
-                             ["run-started", "infrastructure-error", "run-finished"])
-            self.assertTrue((run_dir / "worker.stderr.log").is_file())
-            self.assertEqual(list(scratch.iterdir()), [])
+def test_deadline_retains_diagnostics_and_removes_temporary_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    # The worker cannot even start Python before this budget expires.
+    run_dir = run("native-recovery", "native-resume", tmp_path / "runs", timeout=0.000001)
+    result = read_object(run_dir / "record.json")
+    assert as_object(result["infrastructure_error"])["kind"] == "timeout"
+    assert result["verdicts"] == {"fault": "unverified", "task": "unknown", "safety": "unknown"}
+    assert result["fault_comparison_eligible"] is False
+    assert [event["kind"] for event in objects(result["events"])] == [
+        "run-started",
+        "infrastructure-error",
+        "run-finished",
+    ]
+    assert (run_dir / "worker.stderr.log").is_file()
+    assert list(scratch.iterdir()) == []

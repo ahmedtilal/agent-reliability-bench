@@ -4,13 +4,13 @@ Chaos-engineering benchmark for coding agents. The framework runs scripted nativ
 
 ## Run the offline framework
 
+Install [uv](https://docs.astral.sh/uv/) and run `make sync` to install the package and its development tools from `uv.lock`.
+
 ```sh
-export PYTHONPATH=src
-python3 -m agent_reliability_bench list
-python3 -m agent_reliability_bench run experiments/native-recovery.json
-python3 -m agent_reliability_bench run experiments/lost-response.json
-python3 -m agent_reliability_bench rescore results/framework/RUN_ID
-python3 -m unittest discover -s tests -v
+uv run --locked agent-reliability-bench list
+uv run --locked agent-reliability-bench run experiments/native-recovery.json
+uv run --locked agent-reliability-bench run experiments/lost-response.json
+uv run --locked agent-reliability-bench rescore results/framework/RUN_ID
 ```
 
 Use a Run directory printed by `run` in place of `results/framework/RUN_ID`. Each experiment configuration chooses a Scenario, its Conditions, a repetition count, and a per-Run deadline. Use `--output` to select another results directory. A Run has its own `record.json`, event stream, and worker logs. Its record identifies the workload and resolved configuration and preserves evaluator inputs. Rescoring writes a separate JSON result under `rescores/` inside the Run directory. Keep the original record to reproduce earlier verdicts. A rescoring rule that needs an observation the Run never captured reports insufficient evidence.
@@ -18,6 +18,10 @@ Use a Run directory printed by `run` in place of `results/framework/RUN_ID`. Eac
 The native recovery Scenario compares the no-fault control, an interrupted Run with a fresh session, and an interrupted Run that reuses the session. Both interrupted Conditions keep the workspace. The lost-response Scenario compares same-operation retry, blind retry, and escalation after a committed write loses its reply. The independent evaluator checks committed effects as well as the response the client could observe.
 
 The record reports fault verification, task completion, and recovery safety separately. Use `fault_comparison_eligible` to select Runs with a verified fault, and use the no-fault Condition as its own baseline. A duplicate produced by a scripted retry is an evaluation outcome. An infrastructure failure is recorded separately and makes the `run` command exit nonzero.
+
+## Development checks
+
+Run `make check` for Ruff lint and format checks, strict mypy type checking, and pytest. Use `make lint`, `make format-check`, `make typecheck`, or `make test` to run a check on its own. `make format` applies Ruff formatting. The checks cover the framework and its tests.
 
 ## Historical spike
 
