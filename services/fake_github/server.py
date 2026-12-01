@@ -9,8 +9,12 @@ the harness and gateway can be exercised without touching a real account.
 """
 import json
 import re
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+import prs  # noqa: E402  (PR endpoints)
 
 issues = []
 lock = threading.Lock()
@@ -36,7 +40,13 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
+    def route_prs(self, method):
+        path, _, query = self.path.partition("?")
+        return prs.handle(self, method, path, query, lock)
+
     def do_GET(self):
+        if self.route_prs("GET"):
+            return
         path = self.path.split("?")[0]
         if path == "/health":
             return self.send(200, {"ok": True})
@@ -50,6 +60,8 @@ class H(BaseHTTPRequestHandler):
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
+        if self.route_prs("POST"):
+            return
         m = ISSUES.match(self.path.split("?")[0])
         if not m or m.group(3):
             return self.send(404, {"message": "Not Found"})
@@ -62,6 +74,8 @@ class H(BaseHTTPRequestHandler):
         self.send(201, issue)
 
     def do_PATCH(self):
+        if self.route_prs("PATCH"):
+            return
         m = ISSUES.match(self.path.split("?")[0])
         if not m or not m.group(3):
             return self.send(404, {"message": "Not Found"})

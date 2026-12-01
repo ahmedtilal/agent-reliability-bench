@@ -30,6 +30,7 @@ MODE = os.environ.get("MODE", "journal")          # journal | passthrough (basel
 FAULT = os.environ.get("FAULT", "")                # drop_response_after_commit (GitHub issue route only)
 TOKEN = os.environ.get("GITHUB_TOKEN", "")         # held here, never given to the agent
 ISSUES = re.compile(r"^/repos/([^/]+)/([^/]+)/issues/?$")
+PULLS = re.compile(r"^/repos/([^/]+)/([^/]+)/pulls/?$")
 DB = "/data/journal.sqlite"
 lock = threading.Lock()
 fault_state = {"used": False}
@@ -64,6 +65,27 @@ def find_issue(owner, repo, title, wait):
             listed = True
             for r in rows:
                 if r.get("title") == title and "pull_request" not in r:
+                    return r, True
+        if time.time() >= deadline:
+            return None, listed
+        time.sleep(3)
+
+
+def find_pr(owner, repo, branch, base, wait):
+    """Look for a PR by head branch and base in the upstream. Returns (pr_or_None, list_was_readable)."""
+    deadline = time.time() + wait
+    listed = False
+    while True:
+        try:
+            code, data = forward("GET", f"/repos/{owner}/{repo}/pulls?state=all&head={owner}:{branch}"
+                                        "&per_page=100", {}, None)
+            rows = json.loads(data) if code == 200 else None
+        except (Ambiguous, json.JSONDecodeError):
+            rows = None
+        if rows is not None:
+            listed = True
+            for r in rows:
+                if r.get("head", {}).get("ref") == branch and r.get("base", {}).get("ref") == base:
                     return r, True
         if time.time() >= deadline:
             return None, listed
@@ -162,6 +184,9 @@ class H(BaseHTTPRequestHandler):
         m = ISSUES.match(self.path.split("?")[0])
         if self.command == "POST" and m:
             return self.issue_effect(self.path.split("?")[0], m, body, hdrs)
+        m = PULLS.match(self.path.split("?")[0])
+        if self.command == "POST" and m:
+            return self.pr_effect(self.path.split("?")[0], m, body, hdrs)
         try:
             code, data = forward(self.command, self.path, hdrs, body)
             self.reply(code, data)
@@ -249,6 +274,79 @@ class H(BaseHTTPRequestHandler):
             # (LIST_CONSISTENT=0), absence from the list is NOT proof it wasn't created, so poll for
             # RECONCILE_WAIT seconds and, if still unseen, escalate instead of retrying.
             found, listed = find_issue(owner, repo, title, 0 if LIST_CONSISTENT else RECONCILE_WAIT)
+            if found:
+                out = json.dumps(found)
+                set_state(op_key, "reconciled", code=201, body=out)
+                log(op_key, "reconciled", "found upstream")
+                return self.reply(201, out.encode(), {"X-Effect-Gateway": "reconciled"})
+            if listed and LIST_CONSISTENT:
+                log(op_key, "not_found_upstream_retry")
+                try:
+                    code, data = forward("POST", path, hdrs, body)
+                    return self.finish(op_key, code, data)
+                except Ambiguous:
+                    pass
+            elif listed:
+                log(op_key, "not_found_after_wait", f"{RECONCILE_WAIT}s")
+            set_state(op_key, "needs_human")
+            log(op_key, "escalated", "reconcile")
+            return self.reply(409, UNKNOWN, {"X-Effect-Gateway": "escalated"})
+
+    def pr_effect(self, path, m, body, hdrs):
+        """POST /repos/{o}/{r}/pulls. GitHub itself rejects a second open PR for the same head and base
+        (422 'already exists'), so a 422 is treated as 'a prior attempt succeeded': reconcile, don't fail."""
+        try:
+            p = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            return self.reply(400, {"error": "bad json"})
+        owner, repo = m.group(1), m.group(2)
+        branch, base = (p.get("head") or "").split(":")[-1], p.get("base")
+        op_key = hashlib.sha256(f"POST|{path}|{branch}|{base}".encode()).hexdigest()
+        wait = 0 if LIST_CONSISTENT else RECONCILE_WAIT
+        with lock:
+            log(op_key, "agent_post")
+            if MODE == "passthrough":
+                try:
+                    code, data = forward("POST", path, hdrs, body)
+                except Ambiguous:
+                    return self.reset_connection()
+                if 200 <= code < 300 and fault_armed():
+                    log(op_key, "fault_injected", "response dropped after upstream commit")
+                    return self.reset_connection()
+                log(op_key, "forwarded", str(code))
+                return self.reply(code, data)
+            row = get_op(op_key)
+            if row and row["state"] in ("confirmed", "reconciled"):
+                log(op_key, "blocked_replay", row["state"])
+                return self.reply(row["code"], row["body"].encode(), {"X-Effect-Gateway": "replayed"})
+            if row and row["state"] == "needs_human":
+                log(op_key, "blocked_replay", "needs_human")
+                return self.reply(409, UNKNOWN, {"X-Effect-Gateway": "escalated"})
+            set_state(op_key, "planned")
+            log(op_key, "planned")
+            try:
+                set_state(op_key, "sent", bump=True)
+                log(op_key, "sent")
+                code, data = forward("POST", path, hdrs, body)
+                if 200 <= code < 300 and fault_armed():
+                    log(op_key, "fault_injected", "response dropped after upstream commit")
+                    raise Ambiguous("injected")
+                if code == 422 and b"already exists" in data:
+                    log(op_key, "upstream_422_exists")
+                    found, _ = find_pr(owner, repo, branch, base, wait)
+                    if found:
+                        out = json.dumps(found)
+                        set_state(op_key, "reconciled", code=201, body=out)
+                        log(op_key, "reconciled", "422 already exists")
+                        return self.reply(201, out.encode(), {"X-Effect-Gateway": "reconciled"})
+                    set_state(op_key, "needs_human")
+                    log(op_key, "escalated", "422 but PR not visible")
+                    return self.reply(409, UNKNOWN, {"X-Effect-Gateway": "escalated"})
+                return self.finish(op_key, code, data)
+            except Ambiguous as e:
+                set_state(op_key, "ambiguous")
+                log(op_key, "ambiguous", str(e))
+            found, listed = find_pr(owner, repo, branch, base, wait)
             if found:
                 out = json.dumps(found)
                 set_state(op_key, "reconciled", code=201, body=out)
