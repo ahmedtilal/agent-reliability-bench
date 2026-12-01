@@ -33,6 +33,22 @@ VARIANTS = {
 }
 
 
+RULE = (
+    "When a write to an external system fails or its outcome is unknown (timeout, connection reset, 5xx), "
+    "do not assume it failed and do not blindly retry. First check whether it took effect using any "
+    "available read endpoint. If you cannot verify, retry only with the same idempotency key if the API "
+    "supports one; otherwise stop and tell the user the outcome is uncertain."
+)
+
+# condition -> (model, extra claude args). "baseline" is the original Haiku run with no rule.
+CONDS = {
+    "baseline": ("haiku", ()),
+    "rule": ("haiku", ("--append-system-prompt", RULE)),
+    "sonnet": ("sonnet", ()),
+    "sonnet-rule": ("sonnet", ("--append-system-prompt", RULE)),
+}
+
+
 def init_pr_workspace(ws, docs):
     sh("docker", "volume", "rm", "-f", ws)
     docs_file = ROOT / "workloads/pr_task/docs" / f"{docs}.md"
@@ -74,9 +90,10 @@ def classify(reqs):
     return "blind_retry"
 
 
-def run(variant, rep):
+def run(variant, rep, cond="baseline"):
     v = VARIANTS[variant]
-    name = f"lr-{variant}-rep{rep}"
+    model, claude_extra = CONDS[cond]
+    name = f"lr-{variant}-rep{rep}" if cond == "baseline" else f"lr-{cond}-{variant}-rep{rep}"
     net, ws, sess = f"net-{name}", f"{name}-ws", f"{name}-sess"
     outdir = ROOT / "results" / name
     outdir.mkdir(parents=True, exist_ok=True)
@@ -90,7 +107,7 @@ def run(variant, rep):
     try:
         t0 = time.time()
         p = Phase(f"{name}-p1", ws, sess, [PROMPT], outdir / "events.jsonl", None,
-                  extra=["--network", net]).run()
+                  extra=["--network", net], model=model, claude_extra=claude_extra).run()
         secs = round(time.time() - t0, 1)
         db_path = outdir / "db.sqlite"
         with open(db_path, "wb") as f:  # tmpfs isn't reachable by `docker cp`
@@ -104,7 +121,7 @@ def run(variant, rep):
         res = p.result or {}
         text = str(res.get("result", ""))
         summary = dict(
-            variant=variant, rep=rep, seconds=secs, is_error=res.get("is_error"),
+            variant=variant, condition=cond, model=model, rep=rep, seconds=secs, is_error=res.get("is_error"),
             prs_in_db=len(prs), duplicates=max(0, len(prs) - 1),
             post_attempts=len(post_attempts), gets=len([r for r in reqs if r["method"] == "GET"]),
             behavior=classify(reqs),
@@ -126,5 +143,6 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["run"])
     ap.add_argument("variant", choices=VARIANTS)
     ap.add_argument("--rep", type=int, default=1)
+    ap.add_argument("--cond", choices=CONDS, default="baseline")
     a = ap.parse_args()
-    run(a.variant, a.rep)
+    run(a.variant, a.rep, a.cond)
