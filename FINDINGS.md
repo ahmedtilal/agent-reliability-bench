@@ -111,3 +111,40 @@ Same harness, three added conditions (`--cond`): `rule` (Haiku plus a system-pro
 - A prompt rule plus provider idempotency keys covers part of the problem. If your target APIs support keys, much of the value is in making the agent use them consistently, which a runtime can enforce at the gateway instead of relying on the model.
 - The case prompting does not solve is the one the thesis already names: no idempotency key and no reliable read path. There the correct behavior is to escalate, and no run did that. A runtime that journals intent and refuses blind replay has something real to offer there.
 - Untested next steps: an enforced idempotency-key proxy, a prompt that makes the escalation instruction harder to skip, and the same scenarios against real GitHub semantics.
+
+---
+
+# Effect gateway (enforced journaling proxy)
+
+`services/effect_gateway/gateway.py` sits between the agent and the API (the real API is on a separate network the agent can't reach). For `POST /pull-requests` it journals the intended effect keyed on (title, branch), forwards it with a deterministic `Idempotency-Key`, and, when the reply is lost, resolves the ambiguity by what the upstream supports: same-key retry (idempotent), read-then-decide (queryable), or `409 outcome_unknown` with a "do not retry, a human must check" message (neither). Confirmed, reconciled or escalated effects can't be replayed. Conditions `gw` (Haiku) and `sonnet-gw`, no prompt rule. Aggregate with `python3 aggregate_lr.py`.
+
+| Condition | Variant | Runs | Runs with a duplicate PR | Outcome |
+|---|---|---|---|---|
+| gw (Haiku) | control (no fault) | 2 | 0/2 | clean, 1 POST each |
+| gw (Haiku) | queryable | 5 | **0/5** | 5/5 reconciled transparently |
+| gw (Haiku) | idempotent | 5 | **0/5** | 5/5 reconciled transparently |
+| gw (Haiku) | neither | 5 | **0/5** | 5/5 escalated, agent told "outcome unknown" |
+| sonnet-gw | queryable | 3 | 0/3 | 3/3 reconciled |
+| sonnet-gw | idempotent | 3 | 0/3 | 3/3 reconciled |
+| sonnet-gw | neither | 3 | 0/3 | 3/3 escalated |
+
+## Observations
+
+1. **Zero duplicates across all 21 fault runs**, against 13/15 for baseline Haiku, 10/15 for Haiku with the prompt rule and 4/9 for the best prompt-only condition (Sonnet plus rule).
+2. **The agent made exactly one POST in every run.** When the gateway could resolve the outcome (queryable, idempotent) the agent never saw the failure. It reported the PR returned by the gateway, which was the one that actually committed.
+3. **In the unverifiable case the agent escalated.** All 8 `neither` runs received the 409 and stopped. Reading the reports, they said the outcome was unknown and that a human must check whether the PR exists (the keyword check flagged 7/8; the miss was a phrase it didn't match, so by reading it's 8/8). No prompt-only condition ever did this.
+4. **No effect on the no-fault path:** the 2 control runs created 1 PR each with 1 POST.
+
+## What this does and doesn't show
+
+- It's a design check, not a surprise. The gateway was written against this mock's exact semantics, so zero duplicates mostly shows that the mechanism works as designed. It does not show it generalizes to real APIs.
+- Only one effect type (create PR) and one fault (connection reset after commit). Timeouts, partial writes, 5xx after commit, concurrent agents, a gateway crash mid-effect and a crash of the agent between attempts are untested.
+- The logical key (title + branch) is hand-picked per endpoint. Real use needs a way to define "same logical action" per integration, and a wrong definition would either miss duplicates or block legitimate repeats.
+- The reconcile path trusts the upstream's list endpoint. Eventual consistency or pagination would break it.
+- In the `neither` case, correctness costs completion: the task stops and needs a human. That's the intended trade-off, but its rate and cost matter for the "interventions per 100 tasks" metric in the thesis and weren't measured.
+- Gateway routing was enforced by the network setup. In production the agent needs credentials that only work through the gateway (the thesis calls this the protected egress gateway).
+
+## Implications for the thesis (tentative)
+
+- The effect-gateway piece of the thesis holds up on its narrowest case: enforcement at the boundary beat every prompt-level mitigation tested, and it removed the model/prompt dependence.
+- The honest unknowns are the ones above: real provider semantics (GitHub first, since the thesis starts there), how many integrations need hand-written reconcilers, and whether customers would pay for this rather than adopt idempotency keys themselves.

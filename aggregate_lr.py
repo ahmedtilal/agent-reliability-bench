@@ -4,7 +4,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
-CONDS = ("baseline", "rule", "sonnet", "sonnet-rule")
+CONDS = ("baseline", "rule", "sonnet", "sonnet-rule", "gw", "sonnet-gw")
 VARIANTS = ("control", "queryable", "idempotent", "neither")
 rows = defaultdict(list)
 for p in sorted(Path(__file__).parent.glob("results/lr-*/summary.json")):
