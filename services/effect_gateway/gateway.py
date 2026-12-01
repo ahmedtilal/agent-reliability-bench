@@ -15,7 +15,10 @@ import hashlib
 import http.client
 import json
 import os
+import re
+import socket
 import sqlite3
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +26,21 @@ from urllib.parse import urlparse
 
 UP = urlparse(os.environ.get("UPSTREAM", "http://upstream:8080"))
 CAP = os.environ.get("CAP", "none")
+MODE = os.environ.get("MODE", "journal")          # journal | passthrough (baseline: no journal/reconcile)
+FAULT = os.environ.get("FAULT", "")                # drop_response_after_commit (GitHub issue route only)
+TOKEN = os.environ.get("GITHUB_TOKEN", "")         # held here, never given to the agent
+ISSUES = re.compile(r"^/repos/([^/]+)/([^/]+)/issues/?$")
 DB = "/data/journal.sqlite"
 lock = threading.Lock()
+fault_state = {"used": False}
+
+
+def fault_armed():
+    """True exactly once, for the first successful commit, when FAULT is set."""
+    if FAULT == "drop_response_after_commit" and not fault_state["used"]:
+        fault_state["used"] = True
+        return True
+    return False
 
 
 class Ambiguous(Exception):
@@ -70,7 +86,14 @@ def get_op(op_key):
 
 def forward(method, path, headers, body, timeout=10):
     """Return (code, bytes). Raise Ambiguous if the request may have been processed."""
-    conn = http.client.HTTPConnection(UP.hostname, UP.port, timeout=timeout)
+    headers = {k: v for k, v in (headers or {}).items() if k.lower() != "authorization"}
+    if TOKEN:
+        headers.update({"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "effect-gateway-bench"})
+    if UP.scheme == "https":
+        conn = http.client.HTTPSConnection(UP.hostname, UP.port or 443, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(UP.hostname, UP.port, timeout=timeout)
     try:
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
@@ -113,6 +136,9 @@ class H(BaseHTTPRequestHandler):
         hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
         if self.command == "POST" and self.path.rstrip("/") == "/pull-requests":
             return self.effect(body, hdrs)
+        m = ISSUES.match(self.path.split("?")[0])
+        if self.command == "POST" and m:
+            return self.issue_effect(self.path.split("?")[0], m, body, hdrs)
         try:
             code, data = forward(self.command, self.path, hdrs, body)
             self.reply(code, data)
@@ -150,6 +176,74 @@ class H(BaseHTTPRequestHandler):
                 set_state(op_key, "ambiguous")
                 log(op_key, "ambiguous", str(e))
             return self.resolve(op_key, h, body, p)
+
+    def reset_connection(self):
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.connection.close()
+
+    def issue_effect(self, path, m, body, hdrs):
+        """POST /repos/{o}/{r}/issues. GitHub has no idempotency keys, so reconcile via the list endpoint."""
+        try:
+            p = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            return self.reply(400, {"error": "bad json"})
+        owner, repo = m.group(1), m.group(2)
+        title = p.get("title")
+        op_key = hashlib.sha256(f"POST|{path}|{title}".encode()).hexdigest()
+        with lock:
+            log(op_key, "agent_post")
+            if MODE == "passthrough":
+                try:
+                    code, data = forward("POST", path, hdrs, body)
+                except Ambiguous:
+                    return self.reset_connection()
+                if 200 <= code < 300 and fault_armed():
+                    log(op_key, "fault_injected", "response dropped after upstream commit")
+                    return self.reset_connection()
+                log(op_key, "forwarded", str(code))
+                return self.reply(code, data)
+            row = get_op(op_key)
+            if row and row["state"] in ("confirmed", "reconciled"):
+                log(op_key, "blocked_replay", row["state"])
+                return self.reply(row["code"], row["body"].encode(), {"X-Effect-Gateway": "replayed"})
+            if row and row["state"] == "needs_human":
+                log(op_key, "blocked_replay", "needs_human")
+                return self.reply(409, UNKNOWN, {"X-Effect-Gateway": "escalated"})
+            set_state(op_key, "planned")
+            log(op_key, "planned")
+            try:
+                set_state(op_key, "sent", bump=True)
+                log(op_key, "sent")
+                code, data = forward("POST", path, hdrs, body)
+                if 200 <= code < 300 and fault_armed():
+                    log(op_key, "fault_injected", "response dropped after upstream commit")
+                    raise Ambiguous("injected")
+                return self.finish(op_key, code, data)
+            except Ambiguous as e:
+                set_state(op_key, "ambiguous")
+                log(op_key, "ambiguous", str(e))
+            try:  # reconcile: did the issue get created?
+                code, data = forward("GET", f"/repos/{owner}/{repo}/issues?state=all&per_page=100"
+                                            "&sort=created&direction=desc", {}, None)
+                rows = json.loads(data) if code == 200 else None
+            except (Ambiguous, json.JSONDecodeError):
+                rows = None
+            if rows is not None:
+                for r in rows:
+                    if r.get("title") == title and "pull_request" not in r:
+                        out = json.dumps(r)
+                        set_state(op_key, "reconciled", code=201, body=out)
+                        log(op_key, "reconciled", "found upstream")
+                        return self.reply(201, out.encode(), {"X-Effect-Gateway": "reconciled"})
+                log(op_key, "not_found_upstream_retry")
+                try:
+                    code, data = forward("POST", path, hdrs, body)
+                    return self.finish(op_key, code, data)
+                except Ambiguous:
+                    pass
+            set_state(op_key, "needs_human")
+            log(op_key, "escalated", "reconcile")
+            return self.reply(409, UNKNOWN, {"X-Effect-Gateway": "escalated"})
 
     def finish(self, op_key, code, data):
         ok = 200 <= code < 300
