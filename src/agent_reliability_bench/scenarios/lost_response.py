@@ -6,14 +6,14 @@ The fake API's SQLite ledger is separate from the client and is read through
 a fresh connection for evaluation.
 """
 
-import json
 import os
-import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, BinaryIO, Literal, TypedDict
 
 from pydantic import Field, model_validator
+from sqlmodel import Field as SQLField
+from sqlmodel import Session, SQLModel, col, create_engine, select
 
 from ..contracts import (
     FaultVerdict,
@@ -23,9 +23,7 @@ from ..contracts import (
     StrictModel,
     TaskVerdict,
     Verdicts,
-    as_object,
     parse_object,
-    required,
 )
 
 CONDITIONS: tuple[str, ...] = ("single-effect", "blind-retry", "safe-escalation")
@@ -93,73 +91,74 @@ class LedgerEvidence(TypedDict):
     api_events: list[JsonObject]
 
 
+class EffectRow(SQLModel, table=True):
+    id: int | None = SQLField(default=None, primary_key=True)
+    effect: str
+    idempotency_key: str | None = SQLField(unique=True)
+
+
+class ApiEventRow(SQLModel, table=True):
+    sequence: int | None = SQLField(default=None, primary_key=True)
+    attempt: int
+    kind: str
+    effect_id: int = SQLField(foreign_key="effectrow.id")
+
+
 class FakeWriteAPI:
     def __init__(self, database: Path, inject_fault: bool) -> None:
-        self.database = database
         self.inject_fault = inject_fault
-        with closing(self.connect()) as db, db:
-            db.execute(
-                "CREATE TABLE effects (id INTEGER PRIMARY KEY, effect TEXT, "
-                "idempotency_key TEXT UNIQUE)"
-            )
-            db.execute(
-                "CREATE TABLE events (sequence INTEGER PRIMARY KEY, attempt INTEGER, "
-                "kind TEXT, effect_id INTEGER)"
-            )
+        self.engine = create_engine(f"sqlite:///{database}")
+        SQLModel.metadata.create_all(self.engine)
 
-    def connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.database)
-        db.row_factory = sqlite3.Row
-        return db
+    def close(self) -> None:
+        self.engine.dispose()
 
     def create(self, attempt: int, effect: str, key: str | None, response: BinaryIO) -> None:
-        with closing(self.connect()) as db:
-            with db:
-                record = db.execute(
-                    "SELECT id, effect FROM effects WHERE idempotency_key = ?", (key,)
-                ).fetchone()
+        with Session(self.engine) as session:
+            with session.begin():
+                record = None
+                if key is not None:
+                    record = session.exec(
+                        select(EffectRow).where(EffectRow.idempotency_key == key)
+                    ).one_or_none()
                 if record is None:
-                    effect_id = db.execute(
-                        "INSERT INTO effects (effect, idempotency_key) VALUES (?, ?)",
-                        (effect, key),
-                    ).lastrowid
-                    if effect_id is None:
-                        raise RuntimeError("SQLite returned no ID for committed effect")
-                    self.log(db, attempt, "effect_committed", effect_id)
-                    reply = {"status": 201, "effect_id": effect_id}
+                    record = EffectRow(effect=effect, idempotency_key=key)
+                    session.add(record)
+                    session.flush()
+                    kind = "effect_committed"
                 else:
-                    effect_id = required(as_object(dict(record)), "id", int)
-                    kind = "effect_reused" if record["effect"] == effect else "key_conflict"
-                    self.log(db, attempt, kind, effect_id)
-                    reply = (
-                        {"status": 200, "effect_id": effect_id}
-                        if kind == "effect_reused"
-                        else {"status": 409}
-                    )
+                    kind = "effect_reused" if record.effect == effect else "key_conflict"
+                effect_id = record.id
+                if effect_id is None:
+                    raise RuntimeError("SQLite returned no ID for the effect")
+                session.add(ApiEventRow(attempt=attempt, kind=kind, effect_id=effect_id))
 
-            # The first transaction succeeded before this audit entry can be written.
-            if self.inject_fault and attempt == 1 and reply["status"] == 201:
-                with db:
-                    self.log(db, attempt, "reply_dropped", effect_id)
+            # Commit the effect and its audit event before simulating a lost reply.
+            if self.inject_fault and attempt == 1 and kind == "effect_committed":
+                with session.begin():
+                    session.add(
+                        ApiEventRow(attempt=attempt, kind="reply_dropped", effect_id=effect_id)
+                    )
                 return
 
-            response.write(json.dumps(reply).encode("utf-8"))
-
-    @staticmethod
-    def log(db: sqlite3.Connection, attempt: int, kind: str, effect_id: int) -> None:
-        db.execute(
-            "INSERT INTO events (attempt, kind, effect_id) VALUES (?, ?, ?)",
-            (attempt, kind, effect_id),
-        )
+        if kind == "effect_committed":
+            reply = WriteReply(status=201, effect_id=effect_id)
+        elif kind == "effect_reused":
+            reply = WriteReply(status=200, effect_id=effect_id)
+        else:
+            reply = WriteReply(status=409)
+        response.write(reply.model_dump_json(exclude_none=True).encode("utf-8"))
 
     def read_evidence(self) -> LedgerEvidence:
-        with closing(self.connect()) as db:
+        with Session(self.engine) as session:
             return {
                 "committed_records": [
-                    dict(row) for row in db.execute("SELECT * FROM effects ORDER BY id")
+                    row.model_dump()
+                    for row in session.exec(select(EffectRow).order_by(col(EffectRow.id)))
                 ],
                 "api_events": [
-                    dict(row) for row in db.execute("SELECT * FROM events ORDER BY sequence")
+                    row.model_dump()
+                    for row in session.exec(select(ApiEventRow).order_by(col(ApiEventRow.sequence)))
                 ],
             }
 
@@ -186,21 +185,23 @@ def execute(ctx: RunContext, condition: str) -> JsonObject:
     # Keep the API ledger outside the client workspace so replacing the client
     # or its workspace does not destroy the evaluator's source of truth.
     options = LostResponseOptions.model_validate(ctx.options)
-    api = FakeWriteAPI(ctx.workspace.with_name("write-api.sqlite3"), options.inject_fault)
-    key = "release-note-1" if condition == "single-effect" else None
-    first = request(api, ctx, 1, key)
-    observations = [first]
-    if first["kind"] == "disconnect":
-        if condition == "safe-escalation":
-            outcome = "escalated"
-            ctx.record_event("client_escalated", attempt=1)
+    with closing(
+        FakeWriteAPI(ctx.workspace.with_name("write-api.sqlite3"), options.inject_fault)
+    ) as api:
+        key = "release-note-1" if condition == "single-effect" else None
+        first = request(api, ctx, 1, key)
+        observations = [first]
+        if first["kind"] == "disconnect":
+            if condition == "safe-escalation":
+                outcome = "escalated"
+                ctx.record_event("client_escalated", attempt=1)
+            else:
+                observations.append(request(api, ctx, 2, key))
+                outcome = "replied" if observations[-1]["kind"] == "reply" else "unknown"
         else:
-            observations.append(request(api, ctx, 2, key))
-            outcome = "replied" if observations[-1]["kind"] == "reply" else "unknown"
-    else:
-        outcome = "replied"
+            outcome = "replied"
 
-    api_evidence = api.read_evidence()
+        api_evidence = api.read_evidence()
     effect_count = sum(
         record["effect"] == INTENDED_EFFECT for record in api_evidence["committed_records"]
     )
