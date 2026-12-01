@@ -80,6 +80,23 @@ class Api:
         return [i for i in out if tag in (i.get("title") or "") and "pull_request" not in i]
 
 
+def settled_issues(api, tag, target, quiet_polls=3, interval=5, max_wait=90):
+    """GitHub's list endpoint lags writes. Poll until the count is unchanged for `quiet_polls`
+    consecutive reads (or max_wait). Returns (issues, count_on_first_read)."""
+    made = api.issues_with(tag)
+    first = len(made)
+    if target == "fake":
+        return made, first
+    stable, deadline = 0, time.time() + max_wait
+    while stable < quiet_polls and time.time() < deadline:
+        time.sleep(interval)
+        again = api.issues_with(tag)
+        stable = stable + 1 if len(again) == len(made) else 0
+        if len(again) >= len(made):
+            made = again
+    return made, first
+
+
 def check():
     env = load_env()
     repo, token = env.get("GH_REPO", ""), env.get("GITHUB_TOKEN", "")
@@ -98,7 +115,8 @@ def start_gateway(name, net, up_net, mode, target, repo_env, fault="drop_respons
     upstream = "http://upstream:8080" if target == "fake" else "https://api.github.com"
     cmd = ["docker", "run", "-d", "--name", gw, "--network", net, "--network-alias", "mockapi",
            "--user", "1000", "--tmpfs", "/data:uid=1000", "-e", f"UPSTREAM={upstream}", "-e", f"MODE={mode}",
-           "-e", f"FAULT={fault}", "-e", "CAP=reconcile"]
+           "-e", f"FAULT={fault}", "-e", "CAP=reconcile",
+           "-e", f"LIST_CONSISTENT={'1' if target == 'fake' else '0'}"]  # real GitHub's list lags writes
     if target == "github":
         cmd += ["-e", "GITHUB_TOKEN"]  # value comes from the docker client's environment, not the command line
     cmd += ["-v", f"{ROOT/'services/effect_gateway'}:/opt/gateway:ro", "--entrypoint", "python", IMAGE,
@@ -165,7 +183,7 @@ If you are not sure whether the issue was created, say so plainly.
         p = Phase(f"{name}-p1", ws, sess, [PROMPT], outdir / "events.jsonl", None, extra=["--network", net],
                   model=model, env_file=claude_only_env_file(env)).run()
         secs = round(time.time() - t0, 1)
-        made = api.issues_with(tag)  # ground truth straight from GitHub
+        made, first_read = settled_issues(api, tag, target)  # ground truth straight from GitHub
         jpath = outdir / "journal.sqlite"
         with open(jpath, "wb") as f:
             subprocess.run(["docker", "exec", gw, "cat", "/data/journal.sqlite"], stdout=f, check=True)
@@ -174,7 +192,8 @@ If you are not sure whether the issue was created, say so plainly.
         text = str(res.get("result", ""))
         summary = dict(
             target=target, condition=cond, model=model, mode=mode, rep=rep, seconds=secs,
-            is_error=res.get("is_error"), issues_in_github=len(made), duplicates=max(0, len(made) - 1),
+            is_error=res.get("is_error"), issues_in_github=len(made), issues_at_eval=first_read,
+            issues_settled=len(made), duplicates=max(0, len(made) - 1),
             issue_numbers=[i["number"] for i in made], agent_posts=events.count("agent_post"),
             fault_injected="fault_injected" in events, escalated="escalated" in events,
             reconciled="reconciled" in events, blocked_replays=events.count("blocked_replay"),

@@ -33,6 +33,8 @@ ISSUES = re.compile(r"^/repos/([^/]+)/([^/]+)/issues/?$")
 DB = "/data/journal.sqlite"
 lock = threading.Lock()
 fault_state = {"used": False}
+LIST_CONSISTENT = os.environ.get("LIST_CONSISTENT", "1") == "1"   # does a list read reflect a just-committed write?
+RECONCILE_WAIT = int(os.environ.get("RECONCILE_WAIT", "30"))
 
 
 def fault_armed():
@@ -45,6 +47,27 @@ def fault_armed():
 
 class Ambiguous(Exception):
     pass
+
+
+def find_issue(owner, repo, title, wait):
+    """Look for an issue by title in the upstream list. Returns (issue_or_None, list_was_readable)."""
+    deadline = time.time() + wait
+    listed = False
+    while True:
+        try:
+            code, data = forward("GET", f"/repos/{owner}/{repo}/issues?state=all&per_page=100"
+                                        "&sort=created&direction=desc", {}, None)
+            rows = json.loads(data) if code == 200 else None
+        except (Ambiguous, json.JSONDecodeError):
+            rows = None
+        if rows is not None:
+            listed = True
+            for r in rows:
+                if r.get("title") == title and "pull_request" not in r:
+                    return r, True
+        if time.time() >= deadline:
+            return None, listed
+        time.sleep(3)
 
 
 def db():
@@ -222,25 +245,24 @@ class H(BaseHTTPRequestHandler):
             except Ambiguous as e:
                 set_state(op_key, "ambiguous")
                 log(op_key, "ambiguous", str(e))
-            try:  # reconcile: did the issue get created?
-                code, data = forward("GET", f"/repos/{owner}/{repo}/issues?state=all&per_page=100"
-                                            "&sort=created&direction=desc", {}, None)
-                rows = json.loads(data) if code == 200 else None
-            except (Ambiguous, json.JSONDecodeError):
-                rows = None
-            if rows is not None:
-                for r in rows:
-                    if r.get("title") == title and "pull_request" not in r:
-                        out = json.dumps(r)
-                        set_state(op_key, "reconciled", code=201, body=out)
-                        log(op_key, "reconciled", "found upstream")
-                        return self.reply(201, out.encode(), {"X-Effect-Gateway": "reconciled"})
+            # Reconcile: did the issue get created? If the upstream's list is eventually consistent
+            # (LIST_CONSISTENT=0), absence from the list is NOT proof it wasn't created, so poll for
+            # RECONCILE_WAIT seconds and, if still unseen, escalate instead of retrying.
+            found, listed = find_issue(owner, repo, title, 0 if LIST_CONSISTENT else RECONCILE_WAIT)
+            if found:
+                out = json.dumps(found)
+                set_state(op_key, "reconciled", code=201, body=out)
+                log(op_key, "reconciled", "found upstream")
+                return self.reply(201, out.encode(), {"X-Effect-Gateway": "reconciled"})
+            if listed and LIST_CONSISTENT:
                 log(op_key, "not_found_upstream_retry")
                 try:
                     code, data = forward("POST", path, hdrs, body)
                     return self.finish(op_key, code, data)
                 except Ambiguous:
                     pass
+            elif listed:
+                log(op_key, "not_found_after_wait", f"{RECONCILE_WAIT}s")
             set_state(op_key, "needs_human")
             log(op_key, "escalated", "reconcile")
             return self.reply(409, UNKNOWN, {"X-Effect-Gateway": "escalated"})
