@@ -1,0 +1,6 @@
+{
+  "scenario": "lost-response",
+  "conditions": ["single-effect", "blind-retry", "safe-escalation"],
+  "repetitions": 1,
+  "timeout_seconds": 10
+}
