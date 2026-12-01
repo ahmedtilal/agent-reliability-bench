@@ -196,6 +196,7 @@ def run_cell(cell, rep):
 
     if p1.killed and spec["recovery"]:
         snapshot(ws, sess, outdir / "snapshot-at-kill.txt")
+        sh("docker", "rm", "-f", p1.container, check=False)  # release volumes
         if spec["reset_ws"]:
             init_workspace(ws)
         if not spec["keep_session"]:
