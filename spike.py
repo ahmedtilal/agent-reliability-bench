@@ -225,8 +225,8 @@ def run_cell(cell, rep):
     summary["evaluation"] = evaluate(ws)
     (outdir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
-    for p in (p1,):
-        sh("docker", "rm", "-f", p.container, check=False)
+    for suffix in ("p1", "p2"):  # remove both phase containers so volume names can be reused
+        sh("docker", "rm", "-f", f"agent-{name}-{suffix}", check=False)
 
 
 def main():
