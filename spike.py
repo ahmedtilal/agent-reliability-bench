@@ -25,16 +25,16 @@ SEED_TESTS = 2  # test functions in the seed workspace
 # cell -> kill trigger + recovery. kill=None means no fault (control).
 CELLS = {
     "0": dict(desc="control: no fault", kill=None, recovery=None),
-    "1": dict(desc="kill after 2nd edit; restart from scratch session, keep workspace",
-              kill=("edits", 2), recovery="restart", keep_session=False, reset_ws=False),
-    "2": dict(desc="kill after 2nd edit; native resume, both volumes kept",
-              kill=("edits", 2), recovery="resume", keep_session=True, reset_ws=False),
-    "3": dict(desc="kill after 2nd edit; resume, session volume dropped",
-              kill=("edits", 2), recovery="resume", keep_session=False, reset_ws=False),
+    "1": dict(desc="kill after 1st edit; restart from scratch session, keep workspace",
+              kill=("edits", 1), recovery="restart", keep_session=False, reset_ws=False),
+    "2": dict(desc="kill after 1st edit; native resume, both volumes kept",
+              kill=("edits", 1), recovery="resume", keep_session=True, reset_ws=False),
+    "3": dict(desc="kill after 1st edit; resume, session volume dropped",
+              kill=("edits", 1), recovery="resume", keep_session=False, reset_ws=False),
     "4": dict(desc="kill during pytest run; native resume, both volumes kept",
               kill=("pytest", 3.0), recovery="resume", keep_session=True, reset_ws=False),
-    "5": dict(desc="kill after 2nd edit; resume, workspace reset to seed",
-              kill=("edits", 2), recovery="resume", keep_session=True, reset_ws=True),
+    "5": dict(desc="kill after 1st edit; resume, workspace reset to seed",
+              kill=("edits", 1), recovery="resume", keep_session=True, reset_ws=True),
 }
 
 

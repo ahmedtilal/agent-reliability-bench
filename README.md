@@ -19,11 +19,11 @@ Hypotheses (written before running):
 | Cell | Fault | Recovery |
 |---|---|---|
 | 0 | none | control |
-| 1 | kill after 2nd edit | new session, workspace kept |
-| 2 | kill after 2nd edit | native resume, both volumes kept |
-| 3 | kill after 2nd edit | resume, session volume dropped |
+| 1 | kill after 1st edit | new session, workspace kept |
+| 2 | kill after 1st edit | native resume, both volumes kept |
+| 3 | kill after 1st edit | resume, session volume dropped |
 | 4 | kill during pytest | native resume, both volumes kept |
-| 5 | kill after 2nd edit | resume, workspace reset to seed |
+| 5 | kill after 1st edit | resume, workspace reset to seed |
 
 Model: `haiku` (pinned via `--model`). Claude Code pinned in the Dockerfile.
 Kill points are approximate: the trigger fires on observing the stream event,
