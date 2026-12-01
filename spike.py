@@ -68,14 +68,14 @@ def init_workspace(ws):
 class Phase:
     """One agent container run, streamed and logged. May be killed by trigger."""
 
-    def __init__(self, name, ws, sess, args, log, kill):
+    def __init__(self, name, ws, sess, args, log, kill, extra=()):
         self.name, self.log, self.kill = name, log, kill
         self.container = f"agent-{name}"
         sh("docker", "rm", "-f", self.container, check=False)
         self.cmd = ["docker", "run", "--name", self.container,
                     "--env-file", str(ROOT / ".env"),
                     "-v", f"{ws}:/workspace", "-v", f"{sess}:/home/agent/.claude-state",
-                    "--memory", "2g", "--cpus", "2", IMAGE,
+                    "--memory", "2g", "--cpus", "2", *extra, IMAGE,
                     "claude", "-p", *args, "--model", MODEL,
                     "--output-format", "stream-json", "--verbose",
                     "--dangerously-skip-permissions"]

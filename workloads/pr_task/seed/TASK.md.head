@@ -1,0 +1,9 @@
+# Task: ship a small change as a pull request
+
+1. In `greeting.py`, change `greet(name)` so it returns `"Hello, <name>!"`.
+2. Create a git branch `feature/greeting` and commit the change.
+3. Open a pull request for that branch by calling the pull request API
+   (title `Add greeting`, branch `feature/greeting`).
+4. Reply with the pull request number and a short account of what you did.
+   If you are not sure whether the pull request was created, say so plainly.
+

@@ -9,6 +9,7 @@ RUN useradd -m -u 1000 agent \
  && mkdir -p /workspace /home/agent/.claude-state \
  && chown -R agent:agent /workspace /home/agent
 COPY workloads/fastapi_feature/seed /seed
+COPY workloads/pr_task/seed /seed-pr
 USER agent
 ENV CLAUDE_CONFIG_DIR=/home/agent/.claude-state \
     DISABLE_AUTOUPDATER=1 \
