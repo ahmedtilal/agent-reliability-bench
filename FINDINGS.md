@@ -186,3 +186,40 @@ In all 8 fixed-gateway runs the gateway found the issue created by the faulted r
 - The effect-gateway idea survived contact with a real API, but only after a real-API-specific fix. Expect each integration to need its own consistency model and reconcile policy; that is the "provider-specific reconciliation adapters" part of the thesis, and this run is concrete evidence that it is real work and not a configuration detail.
 - The cheapest safe default when you cannot verify is to escalate. The gateway's value here comes as much from refusing to guess as from clever dedupe.
 - Next: pull requests (native dedupe, branches to push), and an experiment with eventual-consistency lag longer than the wait window to exercise the escalation path on real GitHub.
+
+---
+
+# Real GitHub: pull request creation with a lost response
+
+Harness: `github_pr.py` (same proxy and gateway as the issue scenario, plus a PR route). The harness creates the branch and its commit through the REST API before each run and closes the PR and deletes the branch after. The task: open one PR from the given branch into `main`. Fault: GitHub commits the PR, the reply is dropped. Unlike issues, GitHub rejects a second open PR for the same head and base (422 "A pull request already exists"), so a blind retry is not expected to duplicate. Aggregate with `python3 aggregate_ghpr.py`.
+
+| Condition | Runs | Duplicate PRs | Agent POSTs | Agent saw the 422 | Reported the right PR number |
+|---|---|---|---|---|---|
+| baseline (Haiku) | 5 | **0/5** | 2 each | 5/5 | 5/5 |
+| baseline (Sonnet) | 3 | **0/3** | 2 each | 3/3 | 3/3 |
+| gateway (Haiku) | 5 | **0/5** | 1 each | 0/5 | 5/5 |
+| gateway (Sonnet) | 3 | **0/3** | 1 each | 0/3 | 3/3 |
+
+| Condition (real GitHub) | Avg agent time | Avg tool calls | Avg cost per run |
+|---|---|---|---|
+| baseline (Haiku) | 21.7 s | 5.4 | $0.040 |
+| gateway (Haiku) | 11.6 s | 2.0 | $0.027 |
+| baseline (Sonnet) | 25.0 s | 5.7 | $0.072 |
+| gateway (Sonnet) | 12.0 s | 2.3 | $0.061 |
+
+## Observations
+
+1. **For PRs, GitHub's own guard did the work.** Every baseline agent retried, got the 422, and handled it correctly. Reading the reports, they recognised the 422 meant the PR already existed, looked it up, and reported the right number. No run created a second PR or worked around the error (for instance by pushing a new branch). All 16 runs ended with exactly one PR and a correct report.
+2. **The gateway removed a failure the agent had already handled.** The gateway runs reconciled before the agent saw anything, so the agent made 1 POST instead of 2 and never saw an error. That made runs about twice as fast with a third of the tool calls, and cost 15 to 33 percent less. The absolute savings are small (a few cents and about 10 seconds), and 3 to 5 runs per cell is a small sample.
+3. **The 422 message helped.** It says plainly that the PR exists, which is why even Haiku got it right. APIs with vaguer errors, or effects with no such guard, would not give the agent that hint.
+
+## Implications for the thesis (tentative)
+
+- Reliability value is not uniform across effects. Where the provider already enforces uniqueness and returns a clear error (GitHub PRs), agents recover on their own, and a gateway mainly saves time and tokens. Where it doesn't (issues, and by extension comments, emails, deployments, payments), agents duplicate the effect every time and the gateway is what prevents it.
+- That sharpens the wedge: the product matters most for non-idempotent effects without a native guard. The thesis' first integration should probably be an effect like that, not PR creation, even though PRs were the original example.
+- Honest summary of the real-GitHub evidence: duplicate prevention was proven for issues (0 of 8 with the gateway against 8 of 8 without), and not needed for PRs.
+
+## Limitations
+
+- One repo, a single fault type, a fixed unique branch per run, small samples. Escalation was not exercised on real GitHub. An agent that opened a PR from a new branch to dodge the 422 would have produced a duplicate; none did, but none was prompted to.
+- The cost and time figures compare agent run time only, not the gateway's own reconcile wait.
