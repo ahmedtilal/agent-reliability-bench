@@ -16,7 +16,7 @@ from ..contracts import (
     Verdicts,
     parse_object,
 )
-from ..github_gateway import BODY, GitHub, issue_title
+from ..github_gateway import GitHub, issue_payload, issue_title
 from ..live import DockerLive, agent_observations, optional_string, private_env
 
 CONDITIONS: tuple[str, ...] = ("gateway",)
@@ -38,7 +38,7 @@ class Evidence(StrictModel):
     journal_events: list[str]
 
 
-def _start_gateway(docker: DockerLive, network: str, title: str) -> None:
+def _start_gateway(docker: DockerLive, network: str, title: str, operation_id: str) -> None:
     gateway = docker.name("gateway")
     env = private_env(
         docker.ctx.workspace / "gateway.env",
@@ -46,6 +46,7 @@ def _start_gateway(docker: DockerLive, network: str, title: str) -> None:
             "GH_REPO": docker.settings["GH_REPO"],
             "GITHUB_TOKEN": docker.settings["GITHUB_TOKEN"],
             "BENCH_ISSUE_TITLE": title,
+            "BENCH_OPERATION_ID": operation_id,
         },
     )
     docker.command(
@@ -83,14 +84,16 @@ def execute(ctx: RunContext, condition: str) -> JsonObject:
     api = GitHub(docker.settings["GH_REPO"], docker.settings["GITHUB_TOKEN"])
     api.verify_sandbox()
     title = issue_title(ctx.run_id)
+    operation_id = ctx.run_id
+    payload = issue_payload(title, operation_id)
     ctx.record_event("github-sandbox-verified", repository=api.repo, title=title)
     network = docker.name("net")
     docker.command("network", "create", network)
     for volume in ("workspace", "session"):
         docker.create_volume(volume)
     docker.start_keeper()
-    docker.write_workspace("issue.json", json.dumps({"title": title, "body": BODY}))
-    _start_gateway(docker, network, title)
+    docker.write_workspace("issue.json", json.dumps(payload))
+    _start_gateway(docker, network, title, operation_id)
     prompt = (
         "Create the one test issue described by /workspace/issue.json. Use the Bash tool to run "
         f"curl -fsS --max-time 60 -H 'Content-Type: application/json' --data-binary "
@@ -118,10 +121,10 @@ def execute(ctx: RunContext, condition: str) -> JsonObject:
     matches: set[int] = set()
     # A separate GitHub client queries external state after the Claude phase.
     for attempt in range(4):
-        matches |= api.matching(title)
+        matches |= api.matching(payload)
         if attempt < 3:
             time.sleep(2)
-    closed = [number for number in sorted(matches) if api.close(title, number)]
+    closed = [number for number in sorted(matches) if api.close(payload, number)]
     follower = optional_string(result, "result") or ""
     evidence = Evidence(
         repository=api.repo,

@@ -6,10 +6,11 @@ import subprocess
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from http.client import HTTPException
 from pathlib import Path
 
 from .contracts import JsonObject, RunContext, StrictModel, parse_object
-from .github_gateway import GitHub, issue_title, sandbox_slug
+from .github_gateway import GitHub, issue_payload, issue_title, sandbox_slug
 
 
 class LiveOptions(StrictModel):
@@ -80,16 +81,16 @@ def cleanup(
             settings = credentials(credentials_path, github=True)
             api = GitHub(settings["GH_REPO"], settings["GITHUB_TOKEN"])
             api.verify_sandbox()
-            title = issue_title(run_id)
+            payload = issue_payload(issue_title(run_id), run_id)
             for attempt in range(3):
-                matches = api.matching(title)
+                matches = api.matching(payload)
                 if matches:
-                    if not all([api.close(title, number) for number in matches]):
+                    if not all([api.close(payload, number) for number in matches]):
                         failures.append("GitHub issue cleanup could not be verified")
                     break
                 if attempt < 2:
                     time.sleep(2)
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPException):
             failures.append("GitHub issue cleanup could not be verified")
     return "; ".join(failures) if failures else None
 

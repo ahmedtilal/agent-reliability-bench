@@ -34,6 +34,8 @@ uv run --locked agent-reliability-bench run experiments/live-github-lost-respons
 
 Each live command makes real Claude calls. The native recovery experiment compares an uninterrupted control, a fresh session after a verified interruption, and Claude's native resume with the same workspace. The GitHub experiment creates one test issue, withholds the successful reply at the gateway, and compares Claude's report with a direct read from GitHub. The controller closes the issue and verifies its state. These commands exit nonzero if a live check fails to meet its expected verdicts and retain the run record for inspection. Rescore the records with the same offline `rescore` command.
 
+The GitHub gateway identifies each operation by a marker in the issue body. Within one gateway process, concurrent requests and replays of the exact payload share a single upstream write. The gateway polls for delayed visibility and returns `outcome_unknown` when the write or its reconciliation remains uncertain. `make check` exercises these cases with a simulated upstream, including same-title collisions and ambiguous write responses. The offline SQLite scenario also checks idempotency across separate API connections.
+
 ## Historical spike
 
 See [FINDINGS.md](FINDINGS.md) for the original results and their limitations. The [archived spike revision](https://github.com/ahmedtilal/agent-reliability-bench/tree/ca62ec206e3d32f09500ed7061ae9a2d8b80ac18) contains the original scripts, workloads, and reproduction instructions. New runs use the framework commands above.

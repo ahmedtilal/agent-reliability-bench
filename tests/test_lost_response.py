@@ -1,8 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
+from threading import Barrier
 
 from agent_reliability_bench.contracts import (
+    JsonObject,
     as_object,
     objects,
     parse_object,
@@ -78,4 +81,32 @@ def test_lost_write_survives_reopening_and_its_key_cannot_change_the_effect(tmp_
         "effect_committed",
         "reply_dropped",
         "key_conflict",
+    ]
+
+
+def test_concurrent_requests_with_the_same_key_commit_one_effect(tmp_path: Path) -> None:
+    database = tmp_path / "effects.sqlite3"
+    start = Barrier(2)
+    with (
+        closing(FakeWriteAPI(database, inject_fault=False)) as first_api,
+        closing(FakeWriteAPI(database, inject_fault=False)) as second_api,
+    ):
+
+        def submit(api: FakeWriteAPI, attempt: int) -> JsonObject:
+            reply = BytesIO()
+            start.wait(timeout=5)
+            api.create(attempt, "publish-release-note", "release-1", reply)
+            return parse_object(reply.getvalue())
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(submit, first_api, 1), pool.submit(submit, second_api, 2)
+            replies = [first.result(timeout=10), second.result(timeout=10)]
+        evidence = first_api.read_evidence()
+
+    (record,) = evidence["committed_records"]
+    assert {reply["status"] for reply in replies} == {200, 201}
+    assert all(reply["effect_id"] == record["id"] for reply in replies)
+    assert [event["kind"] for event in evidence["api_events"]] == [
+        "effect_committed",
+        "effect_reused",
     ]

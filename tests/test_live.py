@@ -1,13 +1,14 @@
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
 
 from agent_reliability_bench.__main__ import app
-from agent_reliability_bench.github_gateway import BODY, GitHub, SingleWrite
-from agent_reliability_bench.live import credentials
+from agent_reliability_bench.github_gateway import issue_payload, issue_title
+from agent_reliability_bench.live import cleanup, credentials
 
 
 def test_live_cli_requires_opt_in(tmp_path: Path) -> None:
@@ -51,18 +52,27 @@ def test_credential_selection_is_scoped_and_rejects_an_ordinary_repo(tmp_path: P
         credentials(path, github=True)
 
 
-def test_gateway_allows_one_exact_write_then_reconciles_and_blocks_replay() -> None:
-    api = Mock(spec=GitHub)
-    api.repo = "test/benchmark-sandbox"
-    api.request.return_value = {"number": 11}
-    api.matching.return_value = {11}
-    gateway = SingleWrite(api, "expected issue")
+def test_cleanup_reconstructs_the_issue_identity_after_worker_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = "1" * 32
+    api = Mock()
+    api.matching.return_value = {42}
+    api.close.return_value = True
+    monkeypatch.setattr(
+        "agent_reliability_bench.live.subprocess.run",
+        Mock(return_value=CompletedProcess(["docker"], 0, stdout="", stderr="")),
+    )
+    monkeypatch.setattr(
+        "agent_reliability_bench.live.credentials",
+        Mock(return_value={"GH_REPO": "test/benchmark-sandbox", "GITHUB_TOKEN": "test-token"}),
+    )
+    monkeypatch.setattr("agent_reliability_bench.live.GitHub", Mock(return_value=api))
 
-    assert gateway.submit({"title": "outside scope", "body": BODY})[0] == 403
-    api.request.assert_not_called()
-    payload = {"title": "expected issue", "body": BODY}
-    status, reply = gateway.submit(payload)
-    assert status == 201 and reply["number"] == 11
-    assert gateway.submit(payload) == (status, reply)
-    api.request.assert_called_once_with("POST", "/issues", payload)
-    api.matching.assert_called_once_with("expected issue")
+    assert (
+        cleanup("live-github-lost-response", run_id, tmp_path / ".env", github_verified=False)
+        is None
+    )
+    expected = issue_payload(issue_title(run_id), run_id)
+    api.matching.assert_called_once_with(expected)
+    api.close.assert_called_once_with(expected, 42)

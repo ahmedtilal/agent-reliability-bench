@@ -116,6 +116,8 @@ class FakeWriteAPI:
     def create(self, attempt: int, effect: str, key: str | None, response: BinaryIO) -> None:
         with Session(self.engine) as session:
             with session.begin():
+                # Reserve SQLite's write transaction before looking up the key.
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
                 record = None
                 if key is not None:
                     record = session.exec(
