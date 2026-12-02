@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!workloads/
+!workloads/fastapi_feature/
+!workloads/fastapi_feature/seed/
+!workloads/fastapi_feature/seed/**
+!workloads/pr_task/
+!workloads/pr_task/seed/
+!workloads/pr_task/seed/**

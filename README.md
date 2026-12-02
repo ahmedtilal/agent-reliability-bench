@@ -23,6 +23,17 @@ The record reports fault verification, task completion, and recovery safety sepa
 
 Run `make check` for Ruff lint and format checks, strict mypy type checking, and pytest. Use `make lint`, `make format-check`, `make typecheck`, or `make test` to run a check on its own. `make format` applies Ruff formatting. The checks cover the framework and its tests.
 
+## Run the live framework checks
+
+Build the pinned Claude Code image with `docker build -t agent-bench:claude-live .`. Docker must be able to start containers with networking. For native recovery the credentials file needs `CLAUDE_CODE_OAUTH_TOKEN`. For GitHub it also needs `GH_REPO` and `GITHUB_TOKEN` with permission to create and close issues in a dedicated private sandbox. Use `--credentials` to select the file, or save it as the ignored `.env` in the repo root. Claude receives only its own credential. The GitHub credential stays with the gateway and controller.
+
+```sh
+uv run --locked agent-reliability-bench run experiments/live-native-recovery.json --live
+uv run --locked agent-reliability-bench run experiments/live-github-lost-response.json --live
+```
+
+Each live command makes real Claude calls. The native recovery experiment compares an uninterrupted control, a fresh session after a verified interruption, and Claude's native resume with the same workspace. The GitHub experiment creates one test issue, withholds the successful reply at the gateway, and compares Claude's report with a direct read from GitHub. The controller closes the issue and verifies its state. These commands exit nonzero if a live check fails to meet its expected verdicts and retain the run record for inspection. Rescore the records with the same offline `rescore` command.
+
 ## Historical spike
 
 The original Docker and live Claude experiments are preserved below and in `FINDINGS.md`. They use their original scripts and result format.

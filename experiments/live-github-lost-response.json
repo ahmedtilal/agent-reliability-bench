@@ -1,0 +1,6 @@
+{
+  "scenario": "live-github-lost-response",
+  "conditions": ["gateway"],
+  "repetitions": 1,
+  "timeout_seconds": 150
+}

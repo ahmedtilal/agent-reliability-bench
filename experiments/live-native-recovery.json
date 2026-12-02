@@ -1,0 +1,6 @@
+{
+  "scenario": "live-native-recovery",
+  "conditions": ["control", "fresh-session", "native-resume"],
+  "repetitions": 1,
+  "timeout_seconds": 180
+}

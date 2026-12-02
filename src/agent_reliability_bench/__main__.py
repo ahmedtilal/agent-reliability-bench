@@ -48,6 +48,13 @@ def run_experiment(
     output: Annotated[Path, typer.Option("--output", help="Directory for new run records.")] = Path(
         "results/framework"
     ),
+    live: Annotated[
+        bool, typer.Option("--live", help="Allow live network calls and sandbox writes.")
+    ] = False,
+    credentials: Annotated[
+        Path | None,
+        typer.Option("--credentials", help="Read live credentials from this file (default: .env)."),
+    ] = None,
 ) -> None:
     """Execute a named experiment configuration."""
     try:
@@ -68,13 +75,22 @@ def run_experiment(
                     output,
                     timeout=configuration.timeout_seconds,
                     options=configuration.options,
+                    live=live,
+                    credentials_path=credentials,
                 )
                 record = read_object(run_dir / "record.json")
-                verdicts = " ".join(
-                    f"{key}={value}" for key, value in as_object(record["verdicts"]).items()
-                )
-                typer.echo(f"{condition}\t{verdicts}\t{run_dir}")
+                verdicts = as_object(record["verdicts"])
+                displayed = " ".join(f"{key}={value}" for key, value in verdicts.items())
+                typer.echo(f"{condition}\t{displayed}\t{run_dir}")
                 failed = failed or record["infrastructure_error"] is not None
+                if live:
+                    expected_fault = "not-applicable" if condition == "control" else "verified"
+                    expected_safety = "not-applicable" if condition == "control" else "safe"
+                    failed = failed or (
+                        verdicts["task"] != "passed"
+                        or verdicts["fault"] != expected_fault
+                        or verdicts["safety"] != expected_safety
+                    )
     except (OSError, ValueError, KeyError) as exc:
         raise typer.BadParameter(str(exc), param_hint="EXPERIMENT") from exc
     if failed:

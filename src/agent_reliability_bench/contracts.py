@@ -35,6 +35,8 @@ class RunConfiguration(StrictModel):
 
 
 class WorkerConfiguration(RunConfiguration):
+    run_id: str
+    credentials_path: str | None
     workspace: str
     deadline: float
     events_path: str
@@ -60,6 +62,12 @@ class SavedRun(BaseModel):
 
 
 class RunContext(Protocol):
+    @property
+    def run_id(self) -> str: ...
+
+    @property
+    def credentials_path(self) -> Path | None: ...
+
     @property
     def workspace(self) -> Path: ...
 

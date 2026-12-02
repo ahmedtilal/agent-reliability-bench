@@ -22,7 +22,7 @@ from .contracts import (
     WorkerResult,
     parse_object,
 )
-from .scenarios import load_scenario
+from .scenarios import LIVE_SCENARIOS, load_scenario
 
 
 def _now() -> str:
@@ -37,12 +37,20 @@ def _write_event(path: Path, kind: str, **fields: object) -> None:
 
 class _Context:
     def __init__(
-        self, workspace: Path, options: JsonObject, deadline: float, events_path: Path
+        self,
+        workspace: Path,
+        options: JsonObject,
+        deadline: float,
+        events_path: Path,
+        run_id: str,
+        credentials_path: Path | None,
     ) -> None:
         self.workspace = workspace
         self.options = options
         self._deadline = deadline
         self._events_path = events_path
+        self.run_id = run_id
+        self.credentials_path = credentials_path
 
     @property
     def timeout(self) -> float:
@@ -57,7 +65,12 @@ def _worker(configuration: Path) -> None:
     config = WorkerConfiguration.model_validate_json(configuration.read_bytes())
     scenario = load_scenario(config.scenario)
     ctx = _Context(
-        Path(config.workspace), config.options, config.deadline, Path(config.events_path)
+        Path(config.workspace),
+        config.options,
+        config.deadline,
+        Path(config.events_path),
+        config.run_id,
+        Path(config.credentials_path) if config.credentials_path else None,
     )
     evidence = scenario.execute(ctx, config.condition)
     result = WorkerResult(evidence=evidence, verdicts=scenario.evaluate(evidence))
@@ -116,9 +129,23 @@ def run(
     *,
     timeout: float = 10,
     options: JsonObject | None = None,
+    live: bool = False,
+    credentials_path: Path | None = None,
 ) -> Path:
     """Execute a Condition and return the directory containing its Run record."""
     scenario = load_scenario(scenario_name)
+    is_live = scenario_name in LIVE_SCENARIOS
+    if is_live != live:
+        raise ValueError(
+            "Live scenarios require explicit --live approval; offline scenarios do not use it"
+        )
+    if credentials_path is not None and not is_live:
+        raise ValueError("Credentials are only accepted for live scenarios")
+    if is_live:
+        credentials_path = (credentials_path or Path(".env")).resolve()
+        from .live import credentials
+
+        credentials(credentials_path, github=scenario_name == "live-github-lost-response")
     if condition not in scenario.CONDITIONS:
         raise ValueError(f"Unknown condition {condition!r} for {scenario_name}")
     configuration = RunConfiguration(
@@ -174,6 +201,8 @@ def run(
                 deadline=deadline,
                 events_path=str(events_path),
                 worker_result=str(worker_result),
+                run_id=run_id,
+                credentials_path=str(credentials_path) if credentials_path else None,
             )
             config_path.write_text(worker.model_dump_json(), encoding="utf-8")
             error = _execute(config_path, run_dir, deadline)
@@ -182,6 +211,21 @@ def run(
                 evidence, verdicts = result.evidence, result.verdicts
     except (OSError, ValueError, KeyError) as exc:
         error = {"kind": "runner-error", "message": str(exc)}
+    finally:
+        if is_live and credentials_path is not None:
+            from .live import cleanup
+
+            cleanup_error = cleanup(
+                scenario_name,
+                run_id,
+                credentials_path,
+                github_verified="cleanup_verified" in evidence
+                and evidence["cleanup_verified"] is True,
+            )
+            if cleanup_error:
+                _write_event(events_path, "cleanup-failed", detail=cleanup_error)
+                if error is None:
+                    error = {"kind": "cleanup-error", "message": cleanup_error}
     record.update(
         evidence=evidence,
         verdicts=verdicts.model_dump(),
