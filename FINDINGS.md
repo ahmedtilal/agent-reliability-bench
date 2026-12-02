@@ -1,5 +1,7 @@
 # Spike findings: native `--resume` after SIGKILL
 
+> These are historical spike results. Commands and paths below refer to the [archived spike revision](https://github.com/ahmedtilal/agent-reliability-bench/tree/ca62ec206e3d32f09500ed7061ae9a2d8b80ac18). See [the current README](README.md) for the framework's live and offline commands.
+
 Date: 2026-12-01. Branch: `spike/native-resume`. Raw data: `results/` (git-ignored); reproduce with `python3 aggregate.py`.
 
 ## Setup
